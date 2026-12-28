@@ -8,6 +8,13 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 SCRIPT_NAME="$(basename "$0")"
+APP_ROOT="/opt/docker-php"
+VERSION_FILE="${APP_ROOT}/.version"
+if [[ -f "$VERSION_FILE" ]]; then
+    SCRIPT_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+else
+    SCRIPT_VERSION="1.1.3"
+fi
 
 REDIS_IMAGE="local/redis:7.4"
 BASE_DIR="/opt/docker-redis"
@@ -25,30 +32,16 @@ YELLOW='\033[0;33m'
 BLUE='\033[0;34m'
 RESET='\033[0m'
 
-info() {
-    echo -e "${BLUE}[INFO]${RESET} $*"
-}
-
-success() {
-    echo -e "${GREEN}[ OK ]${RESET} $*"
-}
-
-warn() {
-    echo -e "${YELLOW}[WARN]${RESET} $*"
-}
-
-error() {
-    echo -e "${RED}[ERROR]${RESET} $*" >&2
-}
-
-die() {
-    error "$*"
-    exit 1
-}
+info()    { echo -e "${BLUE}[INFO]${RESET} $*"; }
+success() { echo -e "${GREEN}[ OK ]${RESET} $*"; }
+warn()    { echo -e "${YELLOW}[WARN]${RESET} $*"; }
+error()   { echo -e "${RED}[ERROR]${RESET} $*" >&2; }
+die()     { error "$*"; exit 1; }
 
 usage() {
     cat <<EOF
 
+${SCRIPT_NAME} v${SCRIPT_VERSION}
 Redis Instance Manager - Docker-PHP
 
 Usage:
@@ -61,6 +54,8 @@ Usage:
   $SCRIPT_NAME restart <name>
   $SCRIPT_NAME backup <name>
   $SCRIPT_NAME remove <name> [--purge]
+  $SCRIPT_NAME --version
+  $SCRIPT_NAME --help
 
 Create options:
   --memory <size>       Redis maxmemory (default: 512mb)
@@ -113,8 +108,7 @@ valid_number() {
 }
 
 valid_port() {
-    [[ "$1" =~ ^[0-9]+$ ]] &&
-    (( "$1" >= 1 && "$1" <= 65535 ))
+    [[ "$1" =~ ^[0-9]+$ ]] && (( "$1" >= 1 && "$1" <= 65535 ))
 }
 
 instance_dir() {
@@ -147,11 +141,9 @@ ensure_network() {
         success "Network $REDIS_NETWORK tersedia."
     else
         info "Membuat Docker network $REDIS_NETWORK..."
-
         docker network create \
             --driver bridge \
             "$REDIS_NETWORK" >/dev/null
-
         success "Network berhasil dibuat."
     fi
 }
@@ -161,16 +153,12 @@ generate_password() {
 }
 
 create_instance() {
-    [[ $# -ge 1 ]] || {
-        usage
-        exit 1
-    }
+    [[ $# -ge 1 ]] || { usage; exit 1; }
 
     local name="$1"
     shift
 
-    valid_name "$name" ||
-        die "Nama instance tidak valid."
+    valid_name "$name" || die "Nama instance tidak valid."
 
     local memory="$DEFAULT_MEMORY"
     local mem_limit="$DEFAULT_MEM_LIMIT"
@@ -182,32 +170,31 @@ create_instance() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --memory)
-                memory="$2"
-                shift 2
+                [[ $# -ge 2 && -n "${2:-}" ]] || die "Opsi --memory memerlukan nilai."
+                memory="$2"; shift 2
                 ;;
             --mem-limit)
-                mem_limit="$2"
-                shift 2
+                [[ $# -ge 2 && -n "${2:-}" ]] || die "Opsi --mem-limit memerlukan nilai."
+                mem_limit="$2"; shift 2
                 ;;
             --cpus)
-                cpus="$2"
-                shift 2
+                [[ $# -ge 2 && -n "${2:-}" ]] || die "Opsi --cpus memerlukan nilai."
+                cpus="$2"; shift 2
                 ;;
             --policy)
-                policy="$2"
-                shift 2
+                [[ $# -ge 2 && -n "${2:-}" ]] || die "Opsi --policy memerlukan nilai."
+                policy="$2"; shift 2
                 ;;
             --port)
-                port="$2"
-                shift 2
+                [[ $# -ge 2 && -n "${2:-}" ]] || die "Opsi --port memerlukan nilai."
+                port="$2"; shift 2
                 ;;
             --password)
-                password="$2"
-                shift 2
+                [[ $# -ge 2 && -n "${2:-}" ]] || die "Opsi --password memerlukan nilai."
+                password="$2"; shift 2
                 ;;
             --help|-h)
-                usage
-                exit 0
+                usage; exit 0
                 ;;
             *)
                 die "Opsi tidak dikenal: $1"
@@ -226,37 +213,25 @@ create_instance() {
         valid_port "$port" || die "Port tidak valid."
     fi
 
-    local dir
-    local data
-
+    local dir data
     dir="$(instance_dir "$name")"
     data="$(instance_data "$name")"
 
-    [[ ! -e "$dir" ]] ||
-        die "Instance sudah ada: $dir"
-
-    [[ ! -e "$data" ]] ||
-        die "Direktori data sudah ada: $data. Tidak akan ditimpa."
+    [[ ! -e "$dir" ]] || die "Instance sudah ada: $dir"
+    [[ ! -e "$data" ]] || die "Direktori data sudah ada: $data. Tidak akan ditimpa."
 
     docker image inspect "$REDIS_IMAGE" >/dev/null 2>&1 ||
         die "Image $REDIS_IMAGE tidak ditemukan. Jalankan build-redis.sh terlebih dahulu."
 
     ensure_network
 
-    [[ -n "$password" ]] ||
-        password="$(generate_password)"
-
-    [[ ${#password} -ge 16 ]] ||
-        die "Password minimal 16 karakter."
-
+    [[ -n "$password" ]] || password="$(generate_password)"
+    [[ ${#password} -ge 16 ]] || die "Password minimal 16 karakter."
     [[ "$password" != *$'\n'* && "$password" != *$'\r'* ]] ||
         die "Password tidak boleh mengandung newline."
 
     info "Membuat direktori instance..."
-
-    mkdir -p "$dir"
-    mkdir -p "$data/data"
-
+    mkdir -p "$dir" "$data/data"
     chmod 750 "$dir" "$data"
     chmod 700 "$data/data"
 
@@ -266,7 +241,6 @@ REDIS_IMAGE=${REDIS_IMAGE}
 REDIS_MEMORY=${memory}
 REDIS_POLICY=${policy}
 EOF
-
     chmod 600 "$dir/.env"
 
     cat > "$dir/docker-compose.yml" <<EOF
@@ -328,7 +302,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - 'redis-cli -a "\$\$REDIS_PASSWORD" ping 2>/dev/null | grep -q PONG'
+        - 'REDISCLI_AUTH="\$\$REDIS_PASSWORD" redis-cli ping | grep -q PONG'
       interval: 30s
       timeout: 5s
       retries: 3
@@ -356,16 +330,13 @@ networks:
 EOF
 
     info "Validasi Docker Compose..."
-
     docker compose \
         --project-name "redis-${name}" \
         --env-file "$dir/.env" \
         -f "$dir/docker-compose.yml" \
-        config >/dev/null ||
-        die "Validasi Docker Compose gagal."
+        config >/dev/null || die "Validasi Docker Compose gagal."
 
     info "Menjalankan Redis instance..."
-
     docker compose \
         --project-name "redis-${name}" \
         --env-file "$dir/.env" \
@@ -389,13 +360,11 @@ EOF
     echo "Policy         : $policy"
     echo "Data directory : $data/data"
     echo "Compose file   : $dir/docker-compose.yml"
-
     if [[ -n "$port" ]]; then
         echo "Host endpoint  : 127.0.0.1:$port"
     else
         echo "Host port      : Not published"
     fi
-
     echo "============================================"
     echo
     warn "Simpan password berikut di password manager."
@@ -404,53 +373,34 @@ EOF
 }
 
 list_instances() {
-    printf "%-20s %-22s %-15s %s\n" \
-        "INSTANCE" "CONTAINER" "STATUS" "DATA"
-
-    printf "%-20s %-22s %-15s %s\n" \
-        "--------" "---------" "------" "----"
+    printf "%-20s %-22s %-15s %s\n" "INSTANCE" "CONTAINER" "STATUS" "DATA"
+    printf "%-20s %-22s %-15s %s\n" "--------" "---------" "------" "----"
 
     [[ -d "$BASE_DIR" ]] || return 0
 
-    local file
-    local name
-    local state
-
+    local file name state
     shopt -s nullglob
-
     for file in "$BASE_DIR"/*/docker-compose.yml; do
         name="$(basename "$(dirname "$file")")"
-
-        state="$(docker inspect \
-            -f '{{.State.Status}}' \
-            "redis-$name" 2>/dev/null || echo "not-created")"
-
+        state="$(docker inspect -f '{{.State.Status}}' "redis-$name" 2>/dev/null || echo "not-created")"
         printf "%-20s %-22s %-15s %s\n" \
-            "$name" \
-            "redis-$name" \
-            "$state" \
-            "$(instance_data "$name")/data"
+            "$name" "redis-$name" "$state" "$(instance_data "$name")/data"
     done
-
     shopt -u nullglob
 }
 
 status_instance() {
     local name="$1"
-
     compose "$name" ps
-
     echo
-
     docker exec "redis-$name" \
-        sh -c 'redis-cli -a "$REDIS_PASSWORD" ping' 2>/dev/null ||
+        sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping' ||
         warn "Redis belum merespons PING."
 }
 
 logs_instance() {
     local name="$1"
     shift
-
     if [[ "${1:-}" == "--follow" ]]; then
         compose "$name" logs --tail 100 -f
     else
@@ -460,23 +410,19 @@ logs_instance() {
 
 backup_instance() {
     local name="$1"
-
     local data
     data="$(instance_data "$name")"
 
-    [[ -d "$data/data" ]] ||
-        die "Data Redis tidak ditemukan."
+    [[ -d "$data/data" ]] || die "Data Redis tidak ditemukan."
 
     local backup_dir="/var/backups/docker-redis"
     local archive
-
     mkdir -p "$backup_dir"
     chmod 700 "$backup_dir"
 
     archive="${backup_dir}/redis-${name}-$(date +%Y%m%d-%H%M%S).tar.gz"
 
     info "Menghentikan Redis sementara untuk backup..."
-
     compose "$name" stop
 
     if tar -czf "$archive" -C "$data" data; then
@@ -488,53 +434,38 @@ backup_instance() {
     fi
 
     compose "$name" start
-
     success "Redis instance '$name' dijalankan kembali."
 }
 
 remove_instance() {
     local name="$1"
     shift
-
     local purge=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --purge)
-                purge=true
-                shift
-                ;;
-            *)
-                die "Opsi remove tidak dikenal: $1"
-                ;;
+            --purge) purge=true; shift ;;
+            *) die "Opsi remove tidak dikenal: $1" ;;
         esac
     done
 
-    local dir
-    local data
-
+    local dir data
     dir="$(instance_dir "$name")"
     data="$(instance_data "$name")"
 
-    [[ -f "$dir/docker-compose.yml" ]] ||
-        die "Instance '$name' tidak ditemukan."
+    [[ -f "$dir/docker-compose.yml" ]] || die "Instance '$name' tidak ditemukan."
 
     if [[ "$purge" == true ]]; then
         warn "Data Redis akan dihapus permanen!"
         read -r -p "Ketik '$name' untuk konfirmasi: " confirm
-
-        [[ "$confirm" == "$name" ]] ||
-            die "Konfirmasi tidak sesuai."
+        [[ "$confirm" == "$name" ]] || die "Konfirmasi tidak sesuai."
     else
         warn "Data Redis akan tetap dipertahankan."
         read -r -p "Lanjutkan penghapusan container? [y/N] " confirm
-
-        [[ "$confirm" =~ ^[Yy]$ ]] ||
-            die "Penghapusan dibatalkan."
+        [[ "$confirm" =~ ^[Yy]$ ]] || die "Penghapusan dibatalkan."
     fi
 
     compose "$name" down
-
     rm -rf -- "$dir"
 
     if [[ "$purge" == true ]]; then
@@ -547,68 +478,58 @@ remove_instance() {
 }
 
 main() {
-    require_root
-    check_dependencies
-
     local action="${1:-}"
 
-    [[ -n "$action" ]] || {
-        usage
-        exit 1
-    }
+    case "$action" in
+        --version|-V)
+            echo "${SCRIPT_NAME} version ${SCRIPT_VERSION}"
+            exit 0
+            ;;
+        help|-h|--help|"")
+            usage
+            exit 0
+            ;;
+    esac
 
+    require_root
+    check_dependencies
     shift || true
 
     case "$action" in
-
         create)
             create_instance "$@"
             ;;
-
         list|ls)
             list_instances
             ;;
-
         status)
             [[ $# -eq 1 ]] || die "Gunakan: $SCRIPT_NAME status <name>"
             valid_name "$1" || die "Nama instance tidak valid."
             status_instance "$1"
             ;;
-
         logs)
             [[ $# -ge 1 ]] || die "Gunakan: $SCRIPT_NAME logs <name> [--follow]"
             valid_name "$1" || die "Nama instance tidak valid."
             logs_instance "$@"
             ;;
-
         start|stop|restart)
             [[ $# -eq 1 ]] || die "Gunakan: $SCRIPT_NAME $action <name>"
             valid_name "$1" || die "Nama instance tidak valid."
-
             compose "$1" "$action"
             success "Perintah $action selesai."
             ;;
-
         backup)
             [[ $# -eq 1 ]] || die "Gunakan: $SCRIPT_NAME backup <name>"
             valid_name "$1" || die "Nama instance tidak valid."
             backup_instance "$1"
             ;;
-
         remove|delete)
             [[ $# -ge 1 ]] || die "Gunakan: $SCRIPT_NAME remove <name> [--purge]"
             valid_name "$1" || die "Nama instance tidak valid."
-
             local name="$1"
             shift
-
             remove_instance "$name" "$@"
             ;;
-
-        help|-h|--help)
-            usage
-            ;;
-
         *)
             usage
             die "Perintah tidak dikenal: $action"

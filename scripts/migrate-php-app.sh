@@ -4,8 +4,9 @@
 # Batch migration helper for Docker-PHP applications.
 #
 # Scans /opt/docker-apps, identifies Compose projects using local/php images,
-# reports missing baseline settings, and optionally applies safe additive
-# changes (Docker log rotation and PHP-FPM healthcheck).
+# reports missing baseline settings (including Nginx waf-only-allow.conf audit),
+# and optionally applies safe additive changes (Docker log rotation, PHP-FPM
+# healthcheck, and Application Registry normalization).
 #
 # IMPORTANT:
 # - Only runs docker compose up -d when --apply changes a Compose file.
@@ -14,13 +15,19 @@
 # - Never installs or changes Wazuh Agent configuration.
 # - Does not remove unknown Compose settings.
 # - Uses text-preserving insertion for missing service-level YAML keys.
-# - A per-application backup is created before every changed Compose file.
+# - A per-application backup is created before every changed Compose/registry file.
 #
 set -Eeuo pipefail
 IFS=$'\n\t'
 
 SCRIPT_NAME="migrate-php-app.sh"
-SCRIPT_VERSION="1.3.2"
+APP_INSTALL_ROOT="/opt/docker-php"
+VERSION_FILE="${APP_INSTALL_ROOT}/.version"
+if [[ -f "$VERSION_FILE" ]]; then
+    SCRIPT_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+else
+    SCRIPT_VERSION="1.3.2"
+fi
 
 DOCKER_APPS_DIR="/opt/docker-apps"
 REGISTRY_DIR="/var/lib/docker-php/monitoring/applications"
@@ -49,7 +56,7 @@ Usage:
   ./${SCRIPT_NAME} --dry-run             Scan tanpa mengubah file
   ./${SCRIPT_NAME} --apply               Migrasi, validasi, lalu compose up -d
   ./${SCRIPT_NAME} --apply --name APP    Terapkan hanya untuk satu aplikasi
-  ./${SCRIPT_NAME} --rollback           Pulihkan backup migrasi terbaru
+  ./${SCRIPT_NAME} --rollback            Pulihkan backup migrasi terbaru
   ./${SCRIPT_NAME} --rollback --name APP Pulihkan backup terbaru aplikasi
   ./${SCRIPT_NAME} --verbose             Tampilkan detail tambahan
   ./${SCRIPT_NAME} --version
@@ -60,30 +67,22 @@ Perubahan yang dapat diterapkan:
   - PHP-FPM healthcheck dasar, jika belum ada.
   - Application Registry JSON untuk aplikasi existing, jika metadata valid.
   - FIM diaktifkan hanya jika source dan seluruh writable mount valid.
-  - Registry existing yang valid dan sesuai Compose dipertahankan.
+  - Registry valid dengan monitoring.malware=true diperbaiki menjadi false
+    setelah backup (menghindari warning collector Wazuh/DefenseOps).
   - Registry valid dengan writable berbeda diperbarui hanya pada field writable,
     setelah backup; metadata lainnya dipertahankan.
   - Registry invalid tidak pernah ditimpa otomatis.
   - Perubahan registry dicadangkan dan dapat dipulihkan dengan --rollback.
+  - Audit status waf-only-allow.conf di vhost Nginx (read-only).
 
 Alur --apply:
   1. Backup Compose.
   2. Tambahkan logging/healthcheck yang belum ada.
   3. Validasi seluruh Compose yang diproses.
-  4. Buat registry jika belum ada; registry existing diklasifikasikan:
-     valid/sesuai, valid tetapi writable berbeda (diperbarui saat --apply
-     dengan backup), atau invalid (tidak ditimpa).
+  4. Buat/normalisasi registry (validasi, perbaikan writable & malware=false).
   5. Jika semua validasi berhasil, jalankan docker compose up -d
      untuk aplikasi yang Compose-nya berubah.
   6. Buat report TXT dan JSON.
-
-Batasan:
-  - docker compose up -d dapat recreate container aplikasi yang berubah.
-  - Tidak mengubah Nginx, database, volume, network, Wazuh Agent/group.
-  - Tidak memasang Agent atau mengubah konfigurasi Agent; itu tugas install-agent.sh.
-  - install-agent.sh hanya membaca dan mengintegrasikan registry yang sudah disiapkan.
-  - Tidak mengganti konfigurasi logging/healthcheck yang sudah ada.
-  - Compose yang gagal divalidasi akan dikembalikan dari backup.
 EOF
 }
 
@@ -108,8 +107,6 @@ docker compose version >/dev/null 2>&1 || die "Docker Compose plugin tidak ditem
 command -v python3 >/dev/null 2>&1 || die "python3 tidak ditemukan."
 [[ -d "$DOCKER_APPS_DIR" ]] || die "Direktori tidak ditemukan: ${DOCKER_APPS_DIR}"
 
-# The embedded helper uses only Python standard library. Compose itself parses
-# YAML and emits normalized JSON, avoiding an additional YAML parser dependency.
 compose_json() {
     local compose_file="$1"
     local project_dir
@@ -153,7 +150,6 @@ app, compose_file, raw, service = sys.argv[1:]
 obj=json.loads(raw)
 svc=(obj.get("services") or {}).get(service) or {}
 image=str(svc.get("image") or "")
-version=image.split(":",1)[1] if ":" in image else "unknown"
 container=str(svc.get("container_name") or (app+"-php"))
 logging=svc.get("logging") or {}
 log_ok=(logging.get("driver")=="json-file" and
@@ -182,7 +178,7 @@ for m in mounts:
         or dst.endswith("/bootstrap/cache")
     ):
         writable=src if not writable else writable+";"+src
-# Framework inference is intentionally conservative.
+
 framework="unknown"
 targets=" ".join(str(m.get("target","")) for m in mounts if isinstance(m,dict))
 if "/var/www/html/storage/app" in targets or "/var/www/html/bootstrap/cache" in targets:
@@ -191,8 +187,21 @@ elif "/var/www/html/writable" in targets:
     framework="ci"
 elif "/var/www/html/data" in targets:
     framework="generic"
+
+# Read-only audit of Nginx WAF-only allowlist (Origin Bypass protection)
+nginx_conf=os.path.join("/etc/nginx/sites-available", app+".conf")
+if os.path.isfile(nginx_conf):
+    try:
+        nginx_text=open(nginx_conf, encoding="utf-8", errors="ignore").read()
+        waf_status="OK (waf-only-allow.conf included)" if "waf-only-allow.conf" in nginx_text else "MISSING (rawan Origin Bypass)"
+    except Exception:
+        waf_status="UNREADABLE"
+else:
+    waf_status="VHOST NOT FOUND"
+
 registry=os.path.join("/var/lib/docker-php/monitoring/applications", app+".json")
 registry_status = "MISSING (create on --apply)"
+malware_note=""
 if os.path.isfile(registry):
     try:
         existing=json.load(open(registry, encoding="utf-8"))
@@ -202,10 +211,11 @@ if os.path.isfile(registry):
         old_w=existing.get("writable") if isinstance(existing,dict) else None
         old_list=old_w if isinstance(old_w,list) else ([old_w] if isinstance(old_w,str) and old_w else [])
         old_list=sorted(os.path.realpath(x) for x in old_list if isinstance(x,str))
+        mon=existing.get("monitoring") if isinstance(existing,dict) else None
         core_ok=(isinstance(existing,dict) and existing.get("integration")=="docker-php"
             and existing.get("application")==app and existing.get("container")==container
             and existing.get("source")==expected_source
-            and isinstance(existing.get("monitoring"),dict) and bool(old_list))
+            and isinstance(mon,dict) and bool(old_list))
         def inside(path):
             try: return os.path.commonpath([app_root,path])==app_root
             except ValueError: return False
@@ -213,12 +223,19 @@ if os.path.isfile(registry):
         old_paths_ok=all(os.path.isdir(x) and inside(x) for x in old_list)
         if not core_ok or not paths_ok or not old_paths_ok:
             registry_status="INVALID (will not overwrite)"
-        elif old_list == expected_writable:
-            registry_status="VALID (preserve)"
         else:
-            registry_status="VALID, WRITABLE DIFFERS (repair on --apply)"
+            needs=[]
+            if old_list != expected_writable:
+                needs.append("writable differs")
+            if mon.get("malware") is True:
+                needs.append("malware=true -> set false")
+            if needs:
+                registry_status="VALID, REPAIR ON --apply (" + ", ".join(needs) + ")"
+            else:
+                registry_status="VALID (preserve)"
     except Exception:
         registry_status="INVALID (will not overwrite)"
+
 print(f"Application       : {app}")
 print(f"  Compose         : {compose_file}")
 print(f"  PHP service     : {service}")
@@ -230,6 +247,7 @@ print(f"  Healthcheck     : {'OK' if health_ok else 'MISSING'}")
 print(f"  Read-only       : {'OK' if ro else 'MISSING'}")
 print(f"  no-new-privileges: {'OK' if sec else 'MISSING'}")
 print(f"  Resource limits : {'PRESENT' if limits else 'REVIEW'}")
+print(f"  Nginx WAF-only  : {waf_status}")
 print(f"  Source mount    : {source or 'UNKNOWN'}")
 print(f"  Writable mount  : {writable or 'UNKNOWN'}")
 print(f"  Registry        : {registry_status}")
@@ -238,13 +256,11 @@ if not logging: changes.append("Add Docker log rotation")
 elif not log_ok: changes.append("Logging exists but differs; preserve (manual review)")
 if not health_ok: changes.append("Add basic PHP-FPM healthcheck")
 if not os.path.isfile(registry): changes.append("Create Application Registry for existing app")
-else: changes.append("Classify existing Registry; repair writable only if safely mismatched")
+else: changes.append("Classify existing Registry; repair writable/malware flag if needed")
 print("  Planned         : "+("; ".join(changes) if changes else "No change required"))
 PY
 }
 
-# Add missing keys to the PHP service without parsing/re-serializing YAML.
-# Compose has already parsed the file. This helper only inserts at service scope.
 patch_compose() {
     local compose_file="$1" service="$2"
     python3 - "$compose_file" "$service" <<'PY'
@@ -254,7 +270,6 @@ path=Path(sys.argv[1]); service=sys.argv[2]
 text=path.read_text()
 lines=text.splitlines(keepends=True)
 
-# Find the service declaration under services: (standard 2-space Compose layout).
 service_re=re.compile(r'^  '+re.escape(service)+r':[ \t]*(?:#.*)?(?:\r?\n)?$')
 start=None
 for i,line in enumerate(lines):
@@ -264,7 +279,6 @@ for i,line in enumerate(lines):
 if start is None:
     raise SystemExit(f"Service '{service}' tidak ditemukan pada format Compose standar.")
 
-# Determine service block end: next sibling service (2 spaces) or top-level key.
 end=len(lines)
 for i in range(start+1,len(lines)):
     line=lines[i]
@@ -367,8 +381,8 @@ def normalize_writable(value):
     else: return None
     try: return sorted({str(Path(x).resolve(strict=True)) for x in values})
     except (OSError,RuntimeError): return None
+
 if target.exists():
-    # CONDITION 3: invalid registry; never overwrite automatically.
     try: existing=json.loads(target.read_text(encoding="utf-8"))
     except Exception as exc: raise SystemExit(f"REGISTRY_INVALID: JSON tidak valid ({exc}); registry tidak diubah.")
     if not isinstance(existing,dict):
@@ -384,22 +398,25 @@ if target.exists():
     old_writable=normalize_writable(existing.get("writable"))
     if old_writable is None:
         raise SystemExit("REGISTRY_INVALID: field writable kosong/tidak valid atau path tidak tersedia; registry tidak diubah.")
-    if old_writable==writable_paths:
-        # CONDITION 1: valid and exact; preserve all metadata.
-        if fim_eligible and existing["monitoring"].get("fim") is not True:
-            backup_path.parent.mkdir(parents=True,exist_ok=True)
-            if not backup_path.exists(): shutil.copy2(target,backup_path)
-            existing["monitoring"]["fim"]=True; atomic_write(existing)
-            print("EXISTS_FIM_ENABLED")
-        else: print("EXISTS_VALID")
-    else:
-        # CONDITION 2: valid core registry, writable differs. Backup first,
-        # update only writable, preserve all other metadata.
+
+    updated_reasons=[]
+    if old_writable != writable_paths:
+        existing["writable"] = writable_paths[0] if len(writable_paths)==1 else writable_paths
+        updated_reasons.append("WRITABLE")
+    if fim_eligible and existing["monitoring"].get("fim") is not True:
+        existing["monitoring"]["fim"] = True
+        updated_reasons.append("FIM")
+    if existing["monitoring"].get("malware") is True:
+        existing["monitoring"]["malware"] = False
+        updated_reasons.append("MALWARE_FALSE")
+
+    if updated_reasons:
         backup_path.parent.mkdir(parents=True,exist_ok=True)
         if not backup_path.exists(): shutil.copy2(target,backup_path)
-        existing["writable"]=writable_paths[0] if len(writable_paths)==1 else writable_paths
-        if fim_eligible: existing["monitoring"]["fim"]=True
-        atomic_write(existing); print("EXISTS_WRITABLE_UPDATED")
+        atomic_write(existing)
+        print("EXISTS_UPDATED:" + "+".join(updated_reasons))
+    else:
+        print("EXISTS_VALID")
 else:
     record={"integration":"docker-php","application":app,"container":container,
         "php_version":php,"framework":framework,"source":str(source_path),
@@ -435,7 +452,6 @@ rollback_app() {
     original_name="$(basename "$latest")"
     local target="${DOCKER_APPS_DIR}/${app}/${original_name}"
     cp -a "$latest" "$target"
-    # Restore a registry that this migration changed, or remove one it created.
     local app_backup="$(dirname "$latest")"
     local registry="${REGISTRY_DIR}/${app}.json"
     if [[ -f "${app_backup}/registry-before.json" && -f "$registry" ]]; then
@@ -502,7 +518,8 @@ printf '\n============================================================\n'
 printf ' DOCKER-PHP BATCH MIGRATION SCAN v%s\n' "$SCRIPT_VERSION"
 printf ' Directory: %s\n' "$DOCKER_APPS_DIR"
 printf ' Mode     : %s\n' "$MODE"
-printf ' Registry : create for existing apps; validate/preserve if present\n'
+printf ' Registry : create/validate/normalize (malware=false)\n'
+printf ' Nginx    : audit waf-only-allow.conf (read-only)\n'
 printf ' Agent    : not installed or modified by this script\n'
 printf '============================================================\n\n'
 
@@ -510,7 +527,7 @@ shopt -s nullglob
 for app_dir in "$DOCKER_APPS_DIR"/*; do
     [[ -d "$app_dir" ]] || continue
     app="$(basename "$app_dir")"
-    [[ "$app" == ".migration-backup" ]] && continue
+    [[ "$app" == ".migration-backup" || "$app" == ".migration-reports" ]] && continue
     [[ -z "$APP_FILTER" || "$app" == "$APP_FILTER" ]] || continue
 
     compose_file="$(find_compose "$app_dir" || true)"
@@ -538,7 +555,6 @@ for app_dir in "$DOCKER_APPS_DIR"/*; do
         continue
     fi
 
-    # Determine whether additive changes are needed before taking a backup.
     need_patch="$(python3 - "$json" "$service" <<'PY'
 import json,sys
 obj=json.loads(sys.argv[1]); svc=(obj.get("services") or {}).get(sys.argv[2]) or {}
@@ -569,14 +585,10 @@ PY
         APPS_TO_UP+=("$app")
         log "${app}: Compose berhasil diperbarui dan divalidasi."
     else
-        # Keep a Compose snapshot even for registry-only changes so --rollback
-        # can locate this migration backup and restore registry-before.json.
         cp -a "$compose_file" "$backup_app/$(basename "$compose_file")"
         log "${app}: tidak membutuhkan perubahan Compose; container tidak perlu di-up ulang."
     fi
 
-    # Re-read normalized configuration after patch; registry is based on
-    # effective Compose data. Never overwrite existing registry metadata.
     if ! json_after="$(compose_json "$compose_file")"; then
         warn "${app}: gagal membaca Compose setelah perubahan; registry dilewati."
         FAILED_APPS+=("$app:post-config")
@@ -594,14 +606,10 @@ PY
         chmod 0600 "${backup_app}/registry-created.sha256"
         ((registry_created+=1))
         log "${app}: Application Registry dibuat (${registry_result})."
-    elif [[ "$registry_result" == "EXISTS_FIM_ENABLED" ]]; then
-        log "${app}: Registry valid; hanya monitoring.fim diaktifkan. Container tidak direcreate."
+    elif [[ "$registry_result" == EXISTS_UPDATED:* ]]; then
+        log "${app}: Registry valid dan diperbarui (${registry_result#EXISTS_UPDATED:}). Backup tersimpan."
     elif [[ "$registry_result" == "EXISTS_VALID" ]]; then
-        log "${app}: Registry valid dan writable sesuai Compose; metadata dipertahankan."
-    elif [[ "$registry_result" == "EXISTS_WRITABLE_UPDATED" ]]; then
-        log "${app}: Registry valid tetapi writable berbeda; field writable diperbarui setelah backup. Metadata lainnya dipertahankan."
-    elif [[ "$registry_result" == "EXISTS_FIM_NOT_ELIGIBLE" ]]; then
-        warn "${app}: FIM tidak diaktifkan karena source/writable path belum valid."
+        log "${app}: Registry valid dan sesuai Compose; metadata dipertahankan."
     else
         warn "${app}: status registry tidak dikenal: ${registry_result}"
         FAILED_APPS+=("$app:registry-result")
@@ -611,7 +619,6 @@ PY
     VALIDATED_APPS+=("$app")
 done
 
-# Start/recreate only after every eligible application's Compose is valid.
 if [[ "$MODE" == "apply" ]]; then
     if [[ "$failed" -eq 0 ]]; then
         log "Semua konfigurasi Compose valid. Memulai tahap docker compose up -d."
@@ -703,3 +710,4 @@ PY
 fi
 
 [[ "$failed" -eq 0 ]]
+```[cite: 14]
