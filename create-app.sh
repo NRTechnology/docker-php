@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_NAME="create-php-app.sh"
+SCRIPT_NAME="create-app.sh"
 APP_INSTALL_ROOT="/opt/docker-php"
 VERSION_FILE="${APP_INSTALL_ROOT}/.version"
 if [[ -f "$VERSION_FILE" ]]; then
@@ -12,8 +12,8 @@ else
 fi
 
 # ==============================================================================
-# create-php-app.sh
-# Standard PHP-FPM Docker application generator
+# create-app.sh
+# PHP-FPM and Django Docker application generator
 # ==============================================================================
 
 DOCKER_APPS_DIR="/opt/docker-apps"
@@ -48,7 +48,7 @@ Usage:
 Required options:
   --name          Nama aplikasi / identifier internal.
   --php           Versi PHP-FPM: 7.4 | 8.2 | 8.3 | 8.4 | 8.5
-  --framework     Framework: laravel | ci | generic
+  --framework     Framework: laravel | ci | generic | django
   --domain        Domain yang digunakan oleh Nginx.
 
 Optional options:
@@ -65,6 +65,7 @@ Optional options:
   -V, --version   Tampilkan versi script.
 
 Examples:
+  $0 --name connector --framework django --domain connector.example.go.id --source /srv/connector --wsgi config.wsgi:application --env-file /etc/connector.env
   $0 --name myapp --php 8.3 --framework generic --domain app.example.go.id
   $0 --name myapp --php 8.3 --framework generic --domain app.example.go.id --max-body 16m
   $0 --name laravelapp --php 8.4 --framework laravel --domain laravel.example.go.id --max-body 32m
@@ -115,6 +116,113 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || $# -eq 0 ]]; then
     exit 0
 fi
 
+
+create_django_app() {
+    local root="/var/apps/$APP_NAME"
+    local deploy="/opt/docker-apps/$APP_NAME"
+    local vhost="$NGINX_AVAILABLE/$APP_NAME.conf"
+    local link="$NGINX_ENABLED/$APP_NAME.conf"
+    local target postgres_mount=""
+    [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "Nama aplikasi Django tidak valid."
+    [[ -z "$PHP_VERSION" && "$SEEN_ENABLE_FEATURE" == 0 && "$ENABLE_REDIS" == false ]] || die "Opsi PHP/Redis tidak berlaku untuk Django."
+    [[ "$DJANGO_SOURCE" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_SOURCE/manage.py" && -f "$DJANGO_SOURCE/requirements.txt" ]] || die "--source harus berisi manage.py dan requirements.txt."
+    [[ "$DJANGO_WSGI" =~ ^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+:[a-zA-Z_][a-zA-Z0-9_]*$ ]] || die "Gunakan --wsgi config.wsgi:application."
+    [[ "$DJANGO_ENV" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_ENV" ]] || die "--env-file harus berupa file dengan path absolut."
+    command -v docker >/dev/null && docker compose version >/dev/null || die "Docker Compose tidak tersedia."
+    docker image inspect local/django:3.14 >/dev/null || die "Jalankan scripts/build-image.sh django."
+    [[ -f "$NGINX_WAF_ALLOW_CONFIG" && -f "$NGINX_REALIP_CONFIG" ]] || die "Konfigurasi WAF dan Real IP wajib tersedia."
+    nginx -t || die "Konfigurasi awal Nginx tidak valid."
+    for target in "$root" "$deploy" "$vhost" "$link"; do
+        [[ ! -e "$target" && ! -L "$target" ]] || die "Target sudah ada: $target"
+    done
+    if [[ -d /var/run/postgresql ]]; then
+        postgres_mount="      - /var/run/postgresql:/var/run/postgresql:ro"
+    fi
+
+    install -d -m 0755 "$root" "$deploy"
+    install -d -m 0750 "$deploy/build"
+    install -d -o 10001 -g www-data -m 2750 "$root/run"
+    install -d -o 10001 -g www-data -m 2750 "$root/static" "$root/media"
+    install -m 0600 "$DJANGO_ENV" "$deploy/app.env"
+    install -m 0644 "$DJANGO_SOURCE/requirements.txt" "$deploy/build/requirements.txt"
+    cat > "$deploy/build/Dockerfile" <<'EOF'
+FROM local/django:3.14
+USER root
+COPY requirements.txt /tmp/requirements.txt
+RUN python -m pip install -r /tmp/requirements.txt \
+    && python -m gunicorn --version \
+    && rm /tmp/requirements.txt
+USER 10001:10001
+EOF
+
+    cat > "$deploy/docker-compose.yml" <<EOF
+services:
+  django:
+    build: ./build
+    container_name: "$APP_NAME-django"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - ./app.env
+    tmpfs:
+      - /tmp
+    volumes:
+      - "$DJANGO_SOURCE:/app:ro"
+      - "$root/run:/run/django"
+      - "$root/static:/srv/static"
+      - "$root/media:/srv/media"
+$postgres_mount
+    command:
+      - python
+      - -m
+      - gunicorn
+      - --bind=unix:/run/django/app.sock
+      - --umask=0o007
+      - --workers=2
+      - --access-logfile=-
+      - --error-logfile=-
+      - "$DJANGO_WSGI"
+EOF
+
+    cat > "$vhost" <<EOF
+server {
+    listen 80;
+    server_name $DOMAIN_NAME;
+    include $NGINX_WAF_ALLOW_CONFIG;
+    client_max_body_size $CLIENT_MAX_BODY_SIZE;
+    access_log /var/log/nginx/$APP_NAME.access.log;
+    error_log /var/log/nginx/$APP_NAME.error.log warn;
+
+    location /static/ {
+        alias $root/static/;
+        autoindex off;
+    }
+
+    location / {
+        proxy_pass http://unix:$root/run/app.sock;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$http_x_forwarded_proto;
+    }
+}
+EOF
+    docker compose -f "$deploy/docker-compose.yml" config --quiet || die "Compose Django tidak valid."
+    docker compose -f "$deploy/docker-compose.yml" build || die "Build gagal. Konfigurasi tersedia di $deploy."
+    ln -s "$vhost" "$link"
+    if ! nginx -t; then
+        rm -f -- "$link"
+        die "Validasi Nginx gagal. Symlink Django dilepas."
+    fi
+    log "Django diprovisikan di $deploy. Jalankan migrasi dan collectstatic sebelum memulai container."
+}
+
+DJANGO_SOURCE=""
+DJANGO_WSGI=""
+DJANGO_ENV=""
 APP_NAME=""
 PHP_VERSION=""
 FRAMEWORK=""
@@ -140,6 +248,15 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 && -n "${2:-}" ]] || die "Opsi --php memerlukan nilai."
             [[ "$SEEN_PHP" -eq 0 ]] || die "Opsi --php tidak boleh diulang."
             PHP_VERSION="$2"; SEEN_PHP=1; shift 2
+            ;;
+        --source|--wsgi|--env-file)
+            [[ $# -ge 2 && -n "${2:-}" && "$2" != --* ]] || die "Opsi $1 memerlukan nilai."
+            case "$1" in
+                --source) [[ -z "$DJANGO_SOURCE" ]] || die "--source diulang."; DJANGO_SOURCE="$2" ;;
+                --wsgi) [[ -z "$DJANGO_WSGI" ]] || die "--wsgi diulang."; DJANGO_WSGI="$2" ;;
+                --env-file) [[ -z "$DJANGO_ENV" ]] || die "--env-file diulang."; DJANGO_ENV="$2" ;;
+            esac
+            shift 2
             ;;
         --framework)
             [[ $# -ge 2 && -n "${2:-}" ]] || die "Opsi --framework memerlukan nilai."
@@ -183,7 +300,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$APP_NAME" ]] || die "Opsi --name wajib diisi."
-[[ -n "$PHP_VERSION" ]] || die "Opsi --php wajib diisi."
 [[ -n "$FRAMEWORK" ]] || die "Opsi --framework wajib diisi."
 [[ -n "$DOMAIN_NAME" ]] || die "Opsi --domain wajib diisi."
 
@@ -193,6 +309,30 @@ done
 [[ "$CLIENT_MAX_BODY_SIZE" =~ ^[1-9][0-9]*[kKmMgG]?$ ]] \
     || die "Nilai --max-body tidak valid: ${CLIENT_MAX_BODY_SIZE}. Gunakan ukuran positif seperti 512k, 8m, 16m, atau 1g."
 
+
+# VALIDATE APPLICATION NAME & DOMAIN
+# ==============================================================================
+
+[[ "$APP_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] \
+    || die "Nama aplikasi tidak valid: $APP_NAME"
+[[ "$APP_NAME" != "." && "$APP_NAME" != ".." ]] \
+    || die "Nama aplikasi tidak valid."
+[[ "$APP_NAME" != */* ]] \
+    || die "Nama aplikasi tidak boleh mengandung '/'."
+
+DOMAIN_REGEX='^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$'
+[[ "$DOMAIN_NAME" =~ $DOMAIN_REGEX ]] \
+    || die "Domain tidak valid: $DOMAIN_NAME"
+DOMAIN_NAME="$(printf '%s' "$DOMAIN_NAME" | tr '[:upper:]' '[:lower:]')"
+
+
+# ==============================================================================
+if [[ "$FRAMEWORK" == "django" ]]; then
+    create_django_app
+    exit 0
+fi
+[[ -z "$DJANGO_SOURCE" && -z "$DJANGO_WSGI" && -z "$DJANGO_ENV" ]] || die "Opsi Django tidak berlaku untuk PHP."
+[[ -n "$PHP_VERSION" ]] || die "Opsi --php wajib diisi."
 
 # Security baseline: disable process-execution functions unless explicitly allowed.
 DANGEROUS_PHP_FEATURES=(exec system shell_exec passthru popen proc_open)
@@ -229,23 +369,6 @@ ENABLED_FEATURES_DISPLAY="$(IFS=,; printf '%s' "${ENABLE_FEATURES[*]}")"
 [[ -n "$ENABLED_FEATURES_DISPLAY" ]] || ENABLED_FEATURES_DISPLAY="(tidak ada; semua fitur berisiko dinonaktifkan)"
 log "PHP enabled features: ${ENABLED_FEATURES_DISPLAY}"
 log "PHP disabled_functions: ${DISABLE_FUNCTIONS}"
-
-
-# ==============================================================================
-# VALIDATE APPLICATION NAME & DOMAIN
-# ==============================================================================
-
-[[ "$APP_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] \
-    || die "Nama aplikasi tidak valid: $APP_NAME"
-[[ "$APP_NAME" != "." && "$APP_NAME" != ".." ]] \
-    || die "Nama aplikasi tidak valid."
-[[ "$APP_NAME" != */* ]] \
-    || die "Nama aplikasi tidak boleh mengandung '/'."
-
-DOMAIN_REGEX='^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$'
-[[ "$DOMAIN_NAME" =~ $DOMAIN_REGEX ]] \
-    || die "Domain tidak valid: $DOMAIN_NAME"
-DOMAIN_NAME="$(printf '%s' "$DOMAIN_NAME" | tr '[:upper:]' '[:lower:]')"
 
 
 # ==============================================================================
@@ -835,9 +958,11 @@ log "Testing Docker Compose configuration..."
 docker compose -f "$COMPOSE_FILE" config >/dev/null || die "Docker Compose configuration tidak valid."
 
 log "Testing konfigurasi Nginx..."
-nginx -t || die "nginx -t gagal. Nginx symlink belum diaktifkan."
-
 ln -s "$NGINX_FILE" "$NGINX_LINK"
+if ! nginx -t; then
+    rm -f -- "$NGINX_LINK"
+    die "nginx -t gagal. Symlink virtual host dilepas."
+fi
 log "Nginx virtual host diaktifkan: ${NGINX_LINK}"
 
 

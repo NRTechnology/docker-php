@@ -14,6 +14,9 @@ set -Eeuo pipefail
 #   8.4
 #   8.5
 #
+# Optional image:
+#   django (Python 3.14)
+#
 # Usage:
 #   ./build-image.sh
 #   ./build-image.sh all
@@ -22,14 +25,20 @@ set -Eeuo pipefail
 #   ./build-image.sh 8.2 --no-cache
 #   ./build-image.sh all --no-cache
 #   ./build-image.sh django [--no-cache]
+#   ./build-image.sh --version
 #
 # ==============================================================================
 
-set +e
-trap - ERR
-set -e
-
+SCRIPT_NAME="build-image.sh"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_INSTALL_ROOT="/opt/docker-php"
+VERSION_FILE="${APP_INSTALL_ROOT}/.version"
+
+if [[ -f "$VERSION_FILE" ]]; then
+    SCRIPT_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+else
+    SCRIPT_VERSION="1.1.4"
+fi
 
 VERSIONS=(
     "7.4"
@@ -94,6 +103,8 @@ die() {
 usage() {
     cat <<EOF
 
+${SCRIPT_NAME} v${SCRIPT_VERSION}
+
 Usage:
   $0
   $0 all
@@ -101,6 +112,12 @@ Usage:
   $0 <php-version> [php-version ...]
   $0 django [--no-cache]
   $0 [all|php-version] --no-cache
+  $0 --version | -V
+  $0 --help | -h
+
+Catatan:
+  Opsi 'all' hanya mencakup semua versi PHP (7.4 - 8.5).
+  Image 'django' bersifat opsional dan dipanggil terpisah.
 
 Supported PHP versions:
   7.4
@@ -134,6 +151,12 @@ Examples:
 
   Build semua versi PHP tanpa cache:
     $0 all --no-cache
+
+  Build Django (Python 3.14):
+    $0 django
+
+  Build Django tanpa cache:
+    $0 django --no-cache
 
 EOF
 }
@@ -349,7 +372,7 @@ interactive_menu() {
 
     while true; do
 
-        section "PHP-FPM AND DJANGO IMAGE BUILDER"
+        section "PHP-FPM AND DJANGO IMAGE BUILDER (v${SCRIPT_VERSION})"
 
         echo "Repository:"
         echo "  ${ROOT_DIR}"
@@ -447,6 +470,11 @@ else
 
             --no-cache)
                 NO_CACHE=true
+                ;;
+
+            -V|--version)
+                echo "${SCRIPT_NAME} version ${SCRIPT_VERSION}"
+                exit 0
                 ;;
 
             -h|--help)
