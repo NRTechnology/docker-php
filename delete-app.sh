@@ -3,17 +3,17 @@
 set -Eeuo pipefail
 
 # ============================================================
-# delete-php-app.sh
-# Backup and delete PHP application
+# delete-app.sh
+# Backup and delete PHP-FPM or Django application
 # ============================================================
 
-SCRIPT_NAME="delete-php-app.sh"
+SCRIPT_NAME="delete-app.sh"
 APP_INSTALL_ROOT="/opt/docker-php"
 VERSION_FILE="${APP_INSTALL_ROOT}/.version"
 if [[ -f "$VERSION_FILE" ]]; then
     SCRIPT_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 else
-    SCRIPT_VERSION="1.3.0"
+    SCRIPT_VERSION="1.7.3"
 fi
 
 # ------------------------------------------------------------
@@ -37,7 +37,7 @@ usage() {
     cat <<USAGE
 
 ${SCRIPT_NAME} v${SCRIPT_VERSION}
-Backup and delete PHP application
+Backup and delete PHP-FPM or Django application
 
 Usage:
   $0 <app-name>
@@ -86,29 +86,10 @@ fi
 
 APP_ROOT="${APPS_DIR}/${APP_NAME}"
 APP_DOCKER="${DOCKER_APPS_DIR}/${APP_NAME}"
+COMPOSE_FILE="${APP_DOCKER}/docker-compose.yml"
 
 NGINX_AVAILABLE="${NGINX_SITES_AVAILABLE}/${APP_NAME}.conf"
 NGINX_ENABLED="${NGINX_SITES_ENABLED}/${APP_NAME}.conf"
-
-CONTAINER_NAME="${APP_NAME}-php"
-NETWORK_NAME="${APP_NAME}-network"
-
-# Database name follows application name
-DB_NAME="${APP_NAME}"
-
-# ------------------------------------------------------------
-# Backup paths
-# ------------------------------------------------------------
-
-TIMESTAMP="$(date '+%Y-%m-%d_%H-%M-%S')"
-
-BACKUP_ROOT="${BACKUP_DIR}/${APP_NAME}/${TIMESTAMP}"
-
-APP_BACKUP="${BACKUP_ROOT}/app.tar.gz"
-RESOURCE_BACKUP="${BACKUP_ROOT}/resources.tar.gz"
-PERMISSION_BACKUP="${BACKUP_ROOT}/permissions-backup.txt"
-DB_BACKUP="${BACKUP_ROOT}/database.sql.gz"
-INFO_FILE="${BACKUP_ROOT}/backup-info.txt"
 
 APP_REGISTRY_FILE="${MONITORING_REGISTRY_DIR}/${APP_NAME}.json"
 NGINX_ACCESS_LOG="/var/log/nginx/${APP_NAME}.access.log"
@@ -116,7 +97,7 @@ NGINX_ERROR_LOG="/var/log/nginx/${APP_NAME}.error.log"
 PHP_SOCKET="/run/php/${APP_NAME}.sock"
 
 # ------------------------------------------------------------
-# Basic checks & Client Auto-Detection
+# Basic checks
 # ------------------------------------------------------------
 
 if [[ ! -d "$APP_ROOT" ]]; then
@@ -131,44 +112,118 @@ for cmd in docker tar gzip; do
     fi
 done
 
-DATABASE_CLIENT=""
-if command -v mariadb >/dev/null 2>&1; then
-    DATABASE_CLIENT="mariadb"
-elif command -v mysql >/dev/null 2>&1; then
-    DATABASE_CLIENT="mysql"
+# ------------------------------------------------------------
+# Auto-detect application type (docker-php vs docker-django)
+# ------------------------------------------------------------
+
+APP_TYPE="php"
+DJANGO_SOURCE=""
+CONTAINER_NAME="${APP_NAME}-php"
+NETWORK_NAME="${APP_NAME}-network"
+DB_NAME="${APP_NAME}"
+
+if [[ -f "$APP_REGISTRY_FILE" ]] && command -v python3 >/dev/null 2>&1; then
+    REG_INFO="$(python3 - "$APP_REGISTRY_FILE" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    integration = str(d.get("integration") or "")
+    framework = str(d.get("framework") or "")
+    container = str(d.get("container") or "")
+    source = str(d.get("source") or "")
+    if integration == "docker-django" or framework == "django":
+        print(f"django|{container}|{source}")
+    else:
+        print(f"php|{container}|{source}")
+except Exception:
+    print("unknown||")
+PY
+)"
+    IFS='|' read -r REG_TYPE REG_CONTAINER REG_SOURCE <<< "$REG_INFO"
+    if [[ "$REG_TYPE" == "django" ]]; then
+        APP_TYPE="django"
+        CONTAINER_NAME="${REG_CONTAINER:-${APP_NAME}-django}"
+        DJANGO_SOURCE="$REG_SOURCE"
+    elif [[ "$REG_TYPE" == "php" ]]; then
+        APP_TYPE="php"
+        CONTAINER_NAME="${REG_CONTAINER:-${APP_NAME}-php}"
+    fi
 else
-    echo "[ERROR] Database client (mariadb/mysql) tidak ditemukan." >&2
-    exit 1
+    # Fallback jika registry belum ada / python3 tidak tersedia
+    if [[ -f "$COMPOSE_FILE" ]] && grep -qE "container_name:[[:space:]]*[\"']?${APP_NAME}-django[\"']?" "$COMPOSE_FILE"; then
+        APP_TYPE="django"
+        CONTAINER_NAME="${APP_NAME}-django"
+    elif docker container inspect "${APP_NAME}-django" >/dev/null 2>&1; then
+        APP_TYPE="django"
+        CONTAINER_NAME="${APP_NAME}-django"
+    fi
 fi
 
+# ------------------------------------------------------------
+# Database client auto-detection (only required for PHP apps)
+# ------------------------------------------------------------
+
+DATABASE_CLIENT=""
 DUMP_CLIENT=""
-if command -v mariadb-dump >/dev/null 2>&1; then
-    DUMP_CLIENT="mariadb-dump"
-elif command -v mysqldump >/dev/null 2>&1; then
-    DUMP_CLIENT="mysqldump"
-else
-    echo "[ERROR] Database dump tool (mariadb-dump/mysqldump) tidak ditemukan." >&2
-    exit 1
+
+if [[ "$APP_TYPE" == "php" ]]; then
+    if command -v mariadb >/dev/null 2>&1; then
+        DATABASE_CLIENT="mariadb"
+    elif command -v mysql >/dev/null 2>&1; then
+        DATABASE_CLIENT="mysql"
+    else
+        echo "[ERROR] Database client (mariadb/mysql) tidak ditemukan." >&2
+        exit 1
+    fi
+
+    if command -v mariadb-dump >/dev/null 2>&1; then
+        DUMP_CLIENT="mariadb-dump"
+    elif command -v mysqldump >/dev/null 2>&1; then
+        DUMP_CLIENT="mysqldump"
+    else
+        echo "[ERROR] Database dump tool (mariadb-dump/mysqldump) tidak ditemukan." >&2
+        exit 1
+    fi
 fi
+
+# ------------------------------------------------------------
+# Backup paths
+# ------------------------------------------------------------
+
+TIMESTAMP="$(date '+%Y-%m-%d_%H-%M-%S')"
+BACKUP_ROOT="${BACKUP_DIR}/${APP_NAME}/${TIMESTAMP}"
+
+APP_BACKUP="${BACKUP_ROOT}/app.tar.gz"
+RESOURCE_BACKUP="${BACKUP_ROOT}/resources.tar.gz"
+PERMISSION_BACKUP="${BACKUP_ROOT}/permissions-backup.txt"
+DB_BACKUP="${BACKUP_ROOT}/database.sql.gz"
+INFO_FILE="${BACKUP_ROOT}/backup-info.txt"
 
 # ------------------------------------------------------------
 # Header
 # ------------------------------------------------------------
 
 echo "============================================================"
-echo " Backup & Delete PHP Application"
+echo " Backup & Delete Application (${APP_TYPE})"
 echo "============================================================"
 echo
 echo "Script      : ${SCRIPT_NAME}"
 echo "Version     : ${SCRIPT_VERSION}"
-echo "DB Client   : ${DATABASE_CLIENT} (dump: ${DUMP_CLIENT})"
+echo "App Type    : ${APP_TYPE}"
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo "DB Client   : ${DATABASE_CLIENT} (dump: ${DUMP_CLIENT})"
+fi
 echo
 echo "Application : ${APP_NAME}"
 echo "App root    : ${APP_ROOT}"
 echo "Docker dir  : ${APP_DOCKER}"
 echo "Container   : ${CONTAINER_NAME}"
-echo "Network     : ${NETWORK_NAME}"
-echo "Database    : ${DB_NAME}"
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo "Network     : ${NETWORK_NAME}"
+    echo "Database    : ${DB_NAME}"
+else
+    echo "Source (RO) : ${DJANGO_SOURCE:-unknown (tidak akan dihapus)}"
+fi
 echo
 echo "Nginx:"
 echo "  Available : ${NGINX_AVAILABLE}"
@@ -178,26 +233,33 @@ echo "Backup      : ${BACKUP_ROOT}"
 echo
 
 echo "PERINGATAN:"
-echo "Aplikasi, database, database user, Docker resources,"
+echo "Aplikasi, Docker resources (tanpa menghapus image),"
 echo "dan konfigurasi Nginx akan dihapus setelah backup berhasil."
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo "Database dan database user MySQL/MariaDB juga akan dihapus setelah backup."
+fi
 echo
 echo "Yang akan dihapus:"
-echo "  - Database         : ${DB_NAME}"
-echo "  - Database user    : ${APP_NAME}"
-echo "  - Docker container : ${CONTAINER_NAME}"
-echo "  - Docker network   : ${NETWORK_NAME}"
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo "  - Database         : ${DB_NAME}"
+    echo "  - Database user    : ${APP_NAME}"
+    echo "  - Docker network   : ${NETWORK_NAME}"
+    echo "  - PHP-FPM socket   : ${PHP_SOCKET}"
+fi
+echo "  - Docker container : ${CONTAINER_NAME} (image tetap disimpan)"
 echo "  - Docker config    : ${APP_DOCKER}"
 echo "  - Application      : ${APP_ROOT}"
 echo "  - Nginx available  : ${NGINX_AVAILABLE}"
 echo "  - Nginx enabled    : ${NGINX_ENABLED}"
 echo "  - Nginx access log : ${NGINX_ACCESS_LOG} (+ rotated)"
 echo "  - Nginx error log  : ${NGINX_ERROR_LOG} (+ rotated)"
-echo "  - PHP-FPM socket   : ${PHP_SOCKET}"
 echo "  - App registry     : ${APP_REGISTRY_FILE}"
 echo "  - Resource backup  : ${RESOURCE_BACKUP}"
 echo
-echo "Database akan dibackup terlebih dahulu."
-echo
+if [[ "$APP_TYPE" == "django" && -n "$DJANGO_SOURCE" ]]; then
+    echo "CATATAN: Source code Django di '${DJANGO_SOURCE}' TIDAK akan dihapus."
+    echo
+fi
 
 # ------------------------------------------------------------
 # First confirmation
@@ -234,7 +296,7 @@ chmod 600 "$APP_BACKUP"
 echo "[OK] Application backup selesai: $APP_BACKUP"
 
 # ------------------------------------------------------------
-# Backup supporting resources created by create-php-app.sh
+# Backup supporting resources created by create-app.sh
 # ------------------------------------------------------------
 
 echo
@@ -290,48 +352,53 @@ chmod 600 "$PERMISSION_BACKUP"
 echo "[OK] Permission snapshot: $PERMISSION_BACKUP"
 
 # ------------------------------------------------------------
-# Check database
+# Check & Backup database (PHP only)
 # ------------------------------------------------------------
 
-echo
-echo "============================================================"
-echo "[2/7] Memeriksa database"
-echo "============================================================"
+DB_USER_HOSTS=""
 
-if ! "${DATABASE_CLIENT}" \
-    --batch \
-    --skip-column-names \
-    -e "SELECT SCHEMA_NAME
-        FROM INFORMATION_SCHEMA.SCHEMATA
-        WHERE SCHEMA_NAME='${DB_NAME}';" \
-    | grep -Fxq "$DB_NAME"; then
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo
+    echo "============================================================"
+    echo "[2/7] Memeriksa database"
+    echo "============================================================"
 
-    echo "[ERROR] Database '${DB_NAME}' tidak ditemukan." >&2
-    echo "Backup database dibatalkan. Tidak ada data yang dihapus."
-    echo "Application backup yang sudah dibuat: $APP_BACKUP"
-    exit 1
+    if ! "${DATABASE_CLIENT}" \
+        --batch \
+        --skip-column-names \
+        -e "SELECT SCHEMA_NAME
+            FROM INFORMATION_SCHEMA.SCHEMATA
+            WHERE SCHEMA_NAME='${DB_NAME}';" \
+        | grep -Fxq "$DB_NAME"; then
+
+        echo "[ERROR] Database '${DB_NAME}' tidak ditemukan." >&2
+        echo "Backup database dibatalkan. Tidak ada data yang dihapus."
+        echo "Application backup yang sudah dibuat: $APP_BACKUP"
+        exit 1
+    fi
+
+    echo "[OK] Database ditemukan: ${DB_NAME}"
+
+    echo
+    echo "============================================================"
+    echo "[3/7] Backup database"
+    echo "============================================================"
+
+    "${DUMP_CLIENT}" \
+        --single-transaction \
+        --routines \
+        --triggers \
+        "$DB_NAME" \
+        | gzip > "$DB_BACKUP"
+
+    chmod 600 "$DB_BACKUP"
+    echo "[OK] Database backup selesai: $DB_BACKUP"
+else
+    echo
+    echo "============================================================"
+    echo "[2/7 & 3/7] Database MySQL/MariaDB dilewati (app Django)"
+    echo "============================================================"
 fi
-
-echo "[OK] Database ditemukan: ${DB_NAME}"
-
-# ------------------------------------------------------------
-# Backup database
-# ------------------------------------------------------------
-
-echo
-echo "============================================================"
-echo "[3/7] Backup database"
-echo "============================================================"
-
-"${DUMP_CLIENT}" \
-    --single-transaction \
-    --routines \
-    --triggers \
-    "$DB_NAME" \
-    | gzip > "$DB_BACKUP"
-
-chmod 600 "$DB_BACKUP"
-echo "[OK] Database backup selesai: $DB_BACKUP"
 
 # ------------------------------------------------------------
 # Validate backup
@@ -348,11 +415,13 @@ if ! tar -tzf "$APP_BACKUP" >/dev/null 2>&1; then
 fi
 echo "[OK] Application backup valid."
 
-if ! gzip -t "$DB_BACKUP" >/dev/null 2>&1; then
-    echo "[ERROR] Database backup tidak valid. Tidak ada data yang dihapus." >&2
-    exit 1
+if [[ "$APP_TYPE" == "php" ]]; then
+    if ! gzip -t "$DB_BACKUP" >/dev/null 2>&1; then
+        echo "[ERROR] Database backup tidak valid. Tidak ada data yang dihapus." >&2
+        exit 1
+    fi
+    echo "[OK] Database backup valid."
 fi
-echo "[OK] Database backup valid."
 
 if ! tar -tzf "$RESOURCE_BACKUP" >/dev/null 2>&1; then
     echo "[ERROR] Resource backup tidak valid. Tidak ada data yang dihapus." >&2
@@ -361,30 +430,32 @@ fi
 echo "[OK] Resource backup valid."
 
 # ------------------------------------------------------------
-# Collect database users
+# Collect database users (PHP only)
 # ------------------------------------------------------------
 
-echo
-echo "[CHECK] Memeriksa database user '${APP_NAME}'..."
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo
+    echo "[CHECK] Memeriksa database user '${APP_NAME}'..."
 
-DB_USER_HOSTS="$(
-    "${DATABASE_CLIENT}" \
-        --batch \
-        --skip-column-names \
-        -e "SELECT Host
-            FROM mysql.user
-            WHERE User='${APP_NAME}'
-            ORDER BY Host;"
-)"
+    DB_USER_HOSTS="$(
+        "${DATABASE_CLIENT}" \
+            --batch \
+            --skip-column-names \
+            -e "SELECT Host
+                FROM mysql.user
+                WHERE User='${APP_NAME}'
+                ORDER BY Host;"
+    )"
 
-if [[ -n "$DB_USER_HOSTS" ]]; then
-    echo "[INFO] Database user ditemukan:"
-    while IFS= read -r HOST; do
-        [[ -z "$HOST" ]] && continue
-        echo "  - ${APP_NAME}@${HOST}"
-    done <<< "$DB_USER_HOSTS"
-else
-    echo "[INFO] Database user '${APP_NAME}' tidak ditemukan."
+    if [[ -n "$DB_USER_HOSTS" ]]; then
+        echo "[INFO] Database user ditemukan:"
+        while IFS= read -r HOST; do
+            [[ -z "$HOST" ]] && continue
+            echo "  - ${APP_NAME}@${HOST}"
+        done <<< "$DB_USER_HOSTS"
+    else
+        echo "[INFO] Database user '${APP_NAME}' tidak ditemukan."
+    fi
 fi
 
 # ------------------------------------------------------------
@@ -393,7 +464,8 @@ fi
 
 cat > "$INFO_FILE" <<EOF
 Application : ${APP_NAME}
-Database    : ${DB_NAME}
+App Type    : ${APP_TYPE}
+Database    : $([[ "$APP_TYPE" == "php" ]] && echo "${DB_NAME}" || echo "N/A (Django)")
 Timestamp   : ${TIMESTAMP}
 Hostname    : $(hostname)
 Script      : ${SCRIPT_NAME} v${SCRIPT_VERSION}
@@ -408,7 +480,10 @@ Container:
 ${CONTAINER_NAME}
 
 Network:
-${NETWORK_NAME}
+$([[ "$APP_TYPE" == "php" ]] && echo "${NETWORK_NAME}" || echo "default compose")
+
+Source (Django read-only mount, not deleted):
+${DJANGO_SOURCE:-N/A}
 
 Nginx sites-available:
 ${NGINX_AVAILABLE}
@@ -417,7 +492,7 @@ Nginx sites-enabled:
 ${NGINX_ENABLED}
 
 Database user:
-${APP_NAME}
+$([[ "$APP_TYPE" == "php" ]] && echo "${APP_NAME}" || echo "N/A")
 
 Database user hosts:
 ${DB_USER_HOSTS:-NONE}
@@ -426,7 +501,7 @@ Application backup:
 ${APP_BACKUP}
 
 Database backup:
-${DB_BACKUP}
+$([[ "$APP_TYPE" == "php" ]] && echo "${DB_BACKUP}" || echo "N/A")
 
 Supporting resources backup:
 ${RESOURCE_BACKUP}
@@ -442,7 +517,7 @@ ${NGINX_ACCESS_LOG}
 ${NGINX_ERROR_LOG}
 
 PHP-FPM socket:
-${PHP_SOCKET}
+$([[ "$APP_TYPE" == "php" ]] && echo "${PHP_SOCKET}" || echo "${APP_ROOT}/run/app.sock")
 EOF
 chmod 600 "$INFO_FILE"
 echo "[OK] Backup metadata dibuat: $INFO_FILE"
@@ -457,30 +532,36 @@ echo " BACKUP BERHASIL"
 echo "============================================================"
 echo
 echo "Backup aplikasi : OK"
-echo "Backup database : OK"
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo "Backup database : OK"
+fi
 echo "Backup resource : OK"
 echo
 echo "PERINGATAN FINAL:"
 echo "  - Aplikasi        : ${APP_ROOT}"
 echo "  - Docker config   : ${APP_DOCKER}"
+echo "  - Container       : ${CONTAINER_NAME} (image TIDAK dihapus)"
 echo "  - Nginx config    : ${NGINX_AVAILABLE}, ${NGINX_ENABLED}"
 echo "  - Nginx logs      : ${NGINX_ACCESS_LOG}*, ${NGINX_ERROR_LOG}*"
-echo "  - Registry/Socket : ${APP_REGISTRY_FILE}, ${PHP_SOCKET}"
-echo "  - Database        : ${DB_NAME}"
-echo "  - Database user   : ${APP_NAME}"
-if [[ -n "$DB_USER_HOSTS" ]]; then
-    while IFS= read -r HOST; do
-        [[ -z "$HOST" ]] && continue
-        echo "      * ${APP_NAME}@${HOST}"
-    done <<< "$DB_USER_HOSTS"
-else
-    echo "      (tidak ditemukan)"
+echo "  - App registry    : ${APP_REGISTRY_FILE}"
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo "  - PHP-FPM socket  : ${PHP_SOCKET}"
+    echo "  - Database        : ${DB_NAME}"
+    echo "  - Database user   : ${APP_NAME}"
+    if [[ -n "$DB_USER_HOSTS" ]]; then
+        while IFS= read -r HOST; do
+            [[ -z "$HOST" ]] && continue
+            echo "      * ${APP_NAME}@${HOST}"
+        done <<< "$DB_USER_HOSTS"
+    else
+        echo "      (tidak ditemukan)"
+    fi
 fi
 echo
 echo "Backup tetap tersedia di: ${BACKUP_ROOT}"
 echo
 
-read -r -p "Ketik 'DELETE' untuk menghapus aplikasi, database, dan user database: " DELETE_CONFIRM
+read -r -p "Ketik 'DELETE' untuk menghapus aplikasi ini: " DELETE_CONFIRM
 
 if [[ "$DELETE_CONFIRM" != "DELETE" ]]; then
     echo
@@ -490,64 +571,81 @@ if [[ "$DELETE_CONFIRM" != "DELETE" ]]; then
 fi
 
 # ------------------------------------------------------------
-# Drop database & users
+# Drop database & users (PHP only)
+# ------------------------------------------------------------
+
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo
+    echo "============================================================"
+    echo "[5/7] Menghapus database dan database user"
+    echo "============================================================"
+
+    if "${DATABASE_CLIENT}" -e "DROP DATABASE IF EXISTS \`${DB_NAME}\`;"; then
+        echo "[OK] Database dihapus: ${DB_NAME}"
+    else
+        echo "[ERROR] Gagal menghapus database: ${DB_NAME}" >&2
+        echo "Application dan Docker resources BELUM dihapus."
+        echo "Backup tetap tersedia di: ${BACKUP_ROOT}"
+        exit 1
+    fi
+
+    if [[ -n "$DB_USER_HOSTS" ]]; then
+        while IFS= read -r HOST; do
+            [[ -z "$HOST" ]] && continue
+            ESCAPED_HOST="${HOST//\'/\'\'}"
+            if "${DATABASE_CLIENT}" -e "DROP USER IF EXISTS '${APP_NAME}'@'${ESCAPED_HOST}';"; then
+                echo "[OK] Database user dihapus: ${APP_NAME}@${HOST}"
+            else
+                echo "[ERROR] Gagal menghapus database user: ${APP_NAME}@${HOST}" >&2
+                echo "Application dan Docker resources BELUM dihapus."
+                echo "Backup tetap tersedia di: ${BACKUP_ROOT}"
+                exit 1
+            fi
+        done <<< "$DB_USER_HOSTS"
+    else
+        echo "[INFO] Database user '${APP_NAME}' tidak ditemukan."
+    fi
+else
+    echo
+    echo "============================================================"
+    echo "[5/7] Hapus database MySQL/MariaDB dilewati (app Django)"
+    echo "============================================================"
+fi
+
+# ------------------------------------------------------------
+# Remove Docker resources (keep images intact)
 # ------------------------------------------------------------
 
 echo
 echo "============================================================"
-echo "[5/7] Menghapus database dan database user"
+echo "[6/7] Menghapus Docker resources (image dipertahankan)"
 echo "============================================================"
 
-if "${DATABASE_CLIENT}" -e "DROP DATABASE IF EXISTS \`${DB_NAME}\`;"; then
-    echo "[OK] Database dihapus: ${DB_NAME}"
-else
-    echo "[ERROR] Gagal menghapus database: ${DB_NAME}" >&2
-    echo "Application dan Docker resources BELUM dihapus."
-    echo "Backup tetap tersedia di: ${BACKUP_ROOT}"
-    exit 1
+if [[ -f "$COMPOSE_FILE" ]] && docker compose version >/dev/null 2>&1; then
+    if docker compose -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1; then
+        echo "[OK] Docker Compose stack dihentikan dan dihapus (image tetap disimpan)."
+    else
+        echo "[WARNING] docker compose down gagal; mencoba fallback docker rm."
+    fi
 fi
-
-if [[ -n "$DB_USER_HOSTS" ]]; then
-    while IFS= read -r HOST; do
-        [[ -z "$HOST" ]] && continue
-        ESCAPED_HOST="${HOST//\'/\'\'}"
-        if "${DATABASE_CLIENT}" -e "DROP USER IF EXISTS '${APP_NAME}'@'${ESCAPED_HOST}';"; then
-            echo "[OK] Database user dihapus: ${APP_NAME}@${HOST}"
-        else
-            echo "[ERROR] Gagal menghapus database user: ${APP_NAME}@${HOST}" >&2
-            echo "Application dan Docker resources BELUM dihapus."
-            echo "Backup tetap tersedia di: ${BACKUP_ROOT}"
-            exit 1
-        fi
-    done <<< "$DB_USER_HOSTS"
-else
-    echo "[INFO] Database user '${APP_NAME}' tidak ditemukan."
-fi
-
-# ------------------------------------------------------------
-# Remove Docker resources
-# ------------------------------------------------------------
-
-echo
-echo "============================================================"
-echo "[6/7] Menghapus Docker resources"
-echo "============================================================"
 
 if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
     docker rm -f "$CONTAINER_NAME" >/dev/null
     echo "[OK] Container dihapus: ${CONTAINER_NAME}"
 else
-    echo "[INFO] Container tidak ditemukan: ${CONTAINER_NAME}"
+    echo "[INFO] Container sudah tidak ada: ${CONTAINER_NAME}"
 fi
 
-if docker network inspect "$NETWORK_NAME" >/dev/null 2>&1; then
-    if docker network rm "$NETWORK_NAME" >/dev/null 2>&1; then
-        echo "[OK] Network dihapus: ${NETWORK_NAME}"
+if [[ "$APP_TYPE" == "php" ]]; then
+    if docker network inspect "$NETWORK_NAME" >/dev/null 2>&1; then
+        if docker network rm "$NETWORK_NAME" >/dev/null 2>&1; then
+            echo "[OK] Network dihapus: ${NETWORK_NAME}"
+        else
+            echo "[WARNING] Network tidak dapat dihapus (mungkin masih digunakan container lain): ${NETWORK_NAME}"
+        fi
     else
-        echo "[WARNING] Network tidak dapat dihapus (mungkin masih digunakan container lain): ${NETWORK_NAME}"
+        echo "[INFO] Network sudah tidak ada: ${NETWORK_NAME}"
     fi
-else
-    echo "[INFO] Network tidak ditemukan: ${NETWORK_NAME}"
 fi
 
 # ------------------------------------------------------------
@@ -602,11 +700,13 @@ do
 done
 shopt -u nullglob
 
-if [[ -S "$PHP_SOCKET" || -e "$PHP_SOCKET" || -L "$PHP_SOCKET" ]]; then
-    rm -f -- "$PHP_SOCKET"
-    echo "[OK] PHP-FPM socket dihapus: $PHP_SOCKET"
-else
-    echo "[INFO] PHP-FPM socket tidak ditemukan: $PHP_SOCKET"
+if [[ "$APP_TYPE" == "php" ]]; then
+    if [[ -S "$PHP_SOCKET" || -e "$PHP_SOCKET" || -L "$PHP_SOCKET" ]]; then
+        rm -f -- "$PHP_SOCKET"
+        echo "[OK] PHP-FPM socket dihapus: $PHP_SOCKET"
+    else
+        echo "[INFO] PHP-FPM socket tidak ditemukan: $PHP_SOCKET"
+    fi
 fi
 
 if [[ -f "$APP_REGISTRY_FILE" || -L "$APP_REGISTRY_FILE" ]]; then
@@ -675,9 +775,13 @@ echo "============================================================"
 echo "[DONE] Proses penghapusan aplikasi selesai"
 echo "============================================================"
 echo
-echo "Application : ${APP_NAME}"
-echo "Database    : ${DB_NAME}"
-echo "DB user     : ${APP_NAME}"
+echo "Application : ${APP_NAME} (${APP_TYPE})"
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo "Database    : ${DB_NAME}"
+    echo "DB user     : ${APP_NAME}"
+elif [[ -n "$DJANGO_SOURCE" ]]; then
+    echo "Source (RO) : ${DJANGO_SOURCE} (tidak dihapus)"
+fi
 echo
 echo "Nginx:"
 echo "  Available : ${NGINX_AVAILABLE}"
@@ -686,7 +790,9 @@ echo
 echo "Backup tersedia di:"
 echo "  ${BACKUP_ROOT}"
 echo "  Application : ${APP_BACKUP}"
-echo "  Database    : ${DB_BACKUP}"
+if [[ "$APP_TYPE" == "php" ]]; then
+    echo "  Database    : ${DB_BACKUP}"
+fi
 echo "  Resources   : ${RESOURCE_BACKUP}"
 echo "  Info        : ${INFO_FILE}"
 echo

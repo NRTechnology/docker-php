@@ -5,17 +5,18 @@
 #
 # Scans /opt/docker-apps, identifies Compose projects using local/php images,
 # reports missing baseline settings (including Nginx waf-only-allow.conf audit),
-# and optionally applies safe additive changes (Docker log rotation, PHP-FPM
-# healthcheck, and Application Registry normalization).
+# and optionally applies safe additive changes to align older deployments with
+# the current docker-php security & monitoring baseline.
 #
 # IMPORTANT:
 # - Only runs docker compose up -d when --apply changes a Compose file.
-# - Does not modify Nginx, databases, volumes, networks, Wazuh Agent, or groups.
+# - Does not modify databases, volumes, networks, Wazuh Agent, or groups.
 # - Creates/validates Application Registry for existing Docker-PHP applications.
 # - Never installs or changes Wazuh Agent configuration.
 # - Does not remove unknown Compose settings.
 # - Uses text-preserving insertion for missing service-level YAML keys.
-# - A per-application backup is created before every changed Compose/registry file.
+# - Nginx vhost is only modified when --patch-nginx is explicitly passed.
+# - A per-application backup is created before every changed Compose/registry/Nginx file.
 #
 set -Eeuo pipefail
 IFS=$'\n\t'
@@ -26,11 +27,13 @@ VERSION_FILE="${APP_INSTALL_ROOT}/.version"
 if [[ -f "$VERSION_FILE" ]]; then
     SCRIPT_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 else
-    SCRIPT_VERSION="1.3.2"
+    SCRIPT_VERSION="1.7.3"
 fi
 
 DOCKER_APPS_DIR="/opt/docker-apps"
 REGISTRY_DIR="/var/lib/docker-php/monitoring/applications"
+NGINX_AVAILABLE="/etc/nginx/sites-available"
+NGINX_WAF_ALLOW_CONFIG="/etc/nginx/conf.d/waf-only-allow.conf"
 BACKUP_ROOT="${DOCKER_APPS_DIR}/.migration-backup"
 TIMESTAMP="$(date '+%Y%m%d-%H%M%S')"
 BACKUP_DIR="${BACKUP_ROOT}/${TIMESTAMP}"
@@ -38,6 +41,8 @@ BACKUP_DIR="${BACKUP_ROOT}/${TIMESTAMP}"
 MODE="scan"
 VERBOSE=0
 APP_FILTER=""
+PATCH_NGINX=0
+SKIP_HARDENING=0
 
 log()  { printf '[INFO] %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
@@ -45,67 +50,16 @@ err()  { printf '[ERROR] %s\n' "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
 usage() {
-    cat <<EOF
-${SCRIPT_NAME} v${SCRIPT_VERSION}
-
-Memindai dan memigrasikan seluruh aplikasi Docker-PHP di:
-  ${DOCKER_APPS_DIR}
-
-Usage:
-  ./${SCRIPT_NAME}                       Scan seluruh aplikasi (default)
-  ./${SCRIPT_NAME} --dry-run             Scan tanpa mengubah file
-  ./${SCRIPT_NAME} --apply               Migrasi, validasi, lalu compose up -d
-  ./${SCRIPT_NAME} --apply --name APP    Terapkan hanya untuk satu aplikasi
-  ./${SCRIPT_NAME} --rollback            Pulihkan backup migrasi terbaru
-  ./${SCRIPT_NAME} --rollback --name APP Pulihkan backup terbaru aplikasi
-  ./${SCRIPT_NAME} --verbose             Tampilkan detail tambahan
-  ./${SCRIPT_NAME} --version
-  ./${SCRIPT_NAME} --help
-
-Perubahan yang dapat diterapkan:
-  - Docker json-file log rotation (10m x 5), jika belum ada.
-  - PHP-FPM healthcheck dasar, jika belum ada.
-  - Application Registry JSON untuk aplikasi existing, jika metadata valid.
-  - FIM diaktifkan hanya jika source dan seluruh writable mount valid.
-  - Registry valid dengan monitoring.malware=true diperbaiki menjadi false
-    setelah backup (menghindari warning collector Wazuh/DefenseOps).
-  - Registry valid dengan writable berbeda diperbarui hanya pada field writable,
-    setelah backup; metadata lainnya dipertahankan.
-  - Registry invalid tidak pernah ditimpa otomatis.
-  - Perubahan registry dicadangkan dan dapat dipulihkan dengan --rollback.
-  - Audit status waf-only-allow.conf di vhost Nginx (read-only).
-
-Alur --apply:
-  1. Backup Compose.
-  2. Tambahkan logging/healthcheck yang belum ada.
-  3. Validasi seluruh Compose yang diproses.
-  4. Buat/normalisasi registry (validasi, perbaikan writable & malware=false).
-  5. Jika semua validasi berhasil, jalankan docker compose up -d
-     untuk aplikasi yang Compose-nya berubah.
-  6. Buat report TXT dan JSON.
-EOF
-}
-
-while (($#)); do
-    case "$1" in
-        --dry-run) MODE="scan"; shift ;;
-        --apply) MODE="apply"; shift ;;
-        --rollback) MODE="rollback"; shift ;;
-        --name)
-            [[ $# -ge 2 && -n "${2:-}" ]] || die "--name memerlukan nama aplikasi."
-            APP_FILTER="$2"; shift 2 ;;
-        --verbose|-v) VERBOSE=1; shift ;;
-        --version|-V) echo "${SCRIPT_NAME} version ${SCRIPT_VERSION}"; exit 0 ;;
-        --help|-h) usage; exit 0 ;;
-        *) die "Opsi tidak dikenal: $1" ;;
-    esac
-done
-
-[[ "$EUID" -eq 0 ]] || die "Jalankan script sebagai root."
-command -v docker >/dev/null 2>&1 || die "Docker tidak ditemukan."
+    cat <<EOF "$1" "$EUID" "${2:-}" "${SCRIPT_NAME} "--name "Jalankan "Opsi $# $1" ${DOCKER_APPS_DIR} ${NGINX_WAF_ALLOW_CONFIG};' ${SCRIPT_NAME} ${SCRIPT_VERSION}"; && 'include (($#)); (10m (default) (kecuali (tanpa * *) + - --apply --apply) --apply: --dry-run --dry-run) --help --help|-h) --name --name) --patch-nginx --patch-nginx) --rollback --rollback) --skip-hardening --skip-hardening) --skip-hardening): --verbose --verbose|-v) --version --version|-V) -d -eq -ge -n -t -v ./${SCRIPT_NAME} 0 100 2 5), ; ;; APP APP_FILTER="$2" Application Compose Docker Docker-PHP EOF FIM Hanya Hardening JSON Jika MODE="rollback" Memindai Migrasi Nginx PATCH_NGINX="1;" PHP-FPM Perubahan Pulihkan Registry Registry, SKIP_HARDENING="1;" Scan Sertakan Tampilkan Terapkan Usage: VERBOSE="1;" [/tmp:rw,noexec,nosuid,size="128m]" [[ [no-new-privileges:true] ]] ada. aplikasi aplikasi." backup belum berbeda case command compose container dan dasar, dengan detail di: diaktifkan diberikan: die dikenal: diperbaiki diperbarui diterapkan ditimpa do docker done echo esac existing, exit false. field file hanya healthcheck in ini. invalid jika json-file ke keamanan lalu lama log logging memerlukan memigrasikan memilikinya, mengubah menjadi metadata migrasi monitoring monitoring.malware="true" mount nama nginx otomatis. pada penyisipan pernah pids_limit: read_only/tmpfs) read_only: registry reload. root." rotation saat satu script sebagai security_opt: seluruh shift sisipkan source standar tambahan tanpa terbaru tidak tmpfs: true untuk up usage; v${SCRIPT_VERSION} valid valid. validasi validasi, versi version vhost waf-only-allow.conf while writable writable. x yang || }>/dev/null 2>&1 || die "Docker tidak ditemukan."
 docker compose version >/dev/null 2>&1 || die "Docker Compose plugin tidak ditemukan."
 command -v python3 >/dev/null 2>&1 || die "python3 tidak ditemukan."
 [[ -d "$DOCKER_APPS_DIR" ]] || die "Direktori tidak ditemukan: ${DOCKER_APPS_DIR}"
+
+if [[ "$MODE" == "apply" && "$PATCH_NGINX" -eq 1 ]]; then
+    command -v nginx >/dev/null 2>&1 || die "Nginx tidak ditemukan untuk --patch-nginx."
+    [[ -f "$NGINX_WAF_ALLOW_CONFIG" ]] \
+        || die "File allowlist WAF tidak ditemukan: ${NGINX_WAF_ALLOW_CONFIG}. Jalankan manage-nginx-realip.sh init terlebih dahulu."
+fi
 
 compose_json() {
     local compose_file="$1"
@@ -144,9 +98,11 @@ PY
 
 report_one() {
     local app="$1" compose_file="$2" json="$3" service="$4"
-    python3 - "$app" "$compose_file" "$json" "$service" <<'PY'
+    python3 - "$app" "$compose_file" "$json" "$service" "$PATCH_NGINX" "$SKIP_HARDENING" <<'PY'
 import json, os, sys
-app, compose_file, raw, service = sys.argv[1:]
+app, compose_file, raw, service, patch_nginx, skip_hardening = sys.argv[1:]
+patch_nginx = patch_nginx == "1"
+skip_hardening = skip_hardening == "1"
 obj=json.loads(raw)
 svc=(obj.get("services") or {}).get(service) or {}
 image=str(svc.get("image") or "")
@@ -158,7 +114,9 @@ log_ok=(logging.get("driver")=="json-file" and
 health_ok=bool(svc.get("healthcheck"))
 ro=svc.get("read_only") is True
 sec=any("no-new-privileges:true" in str(x) for x in (svc.get("security_opt") or []))
-limits=bool(svc.get("cpus") or svc.get("mem_limit") or svc.get("pids_limit"))
+tmpfs_ok=any("/tmp" in str(x) for x in (svc.get("tmpfs") or []))
+pids_ok=bool(svc.get("pids_limit"))
+limits=bool(svc.get("cpus") or svc.get("mem_limit") or pids_ok)
 mounts=svc.get("volumes") or []
 source=""
 writable=""
@@ -188,12 +146,17 @@ elif "/var/www/html/writable" in targets:
 elif "/var/www/html/data" in targets:
     framework="generic"
 
-# Read-only audit of Nginx WAF-only allowlist (Origin Bypass protection)
+# Audit Nginx WAF-only allowlist (Origin Bypass protection)
 nginx_conf=os.path.join("/etc/nginx/sites-available", app+".conf")
+waf_missing=False
 if os.path.isfile(nginx_conf):
     try:
         nginx_text=open(nginx_conf, encoding="utf-8", errors="ignore").read()
-        waf_status="OK (waf-only-allow.conf included)" if "waf-only-allow.conf" in nginx_text else "MISSING (rawan Origin Bypass)"
+        if "waf-only-allow.conf" in nginx_text:
+            waf_status="OK (waf-only-allow.conf included)"
+        else:
+            waf_status="MISSING (rawan Origin Bypass)"
+            waf_missing=True
     except Exception:
         waf_status="UNREADABLE"
 else:
@@ -201,7 +164,6 @@ else:
 
 registry=os.path.join("/var/lib/docker-php/monitoring/applications", app+".json")
 registry_status = "MISSING (create on --apply)"
-malware_note=""
 if os.path.isfile(registry):
     try:
         existing=json.load(open(registry, encoding="utf-8"))
@@ -246,6 +208,8 @@ print(f"  Logging         : {'OK' if log_ok else 'MISSING / NONSTANDARD'}")
 print(f"  Healthcheck     : {'OK' if health_ok else 'MISSING'}")
 print(f"  Read-only       : {'OK' if ro else 'MISSING'}")
 print(f"  no-new-privileges: {'OK' if sec else 'MISSING'}")
+print(f"  tmpfs /tmp      : {'OK' if tmpfs_ok else 'MISSING'}")
+print(f"  pids_limit      : {'OK' if pids_ok else 'MISSING'}")
 print(f"  Resource limits : {'PRESENT' if limits else 'REVIEW'}")
 print(f"  Nginx WAF-only  : {waf_status}")
 print(f"  Source mount    : {source or 'UNKNOWN'}")
@@ -255,6 +219,13 @@ changes=[]
 if not logging: changes.append("Add Docker log rotation")
 elif not log_ok: changes.append("Logging exists but differs; preserve (manual review)")
 if not health_ok: changes.append("Add basic PHP-FPM healthcheck")
+if not skip_hardening:
+    if not ro: changes.append("Add read_only: true")
+    if not sec: changes.append("Add no-new-privileges:true")
+    if not tmpfs_ok: changes.append("Add tmpfs /tmp (noexec,nosuid)")
+    if not pids_ok: changes.append("Add pids_limit: 100")
+if waf_missing:
+    changes.append("Insert waf-only-allow.conf into Nginx vhost" if patch_nginx else "Nginx waf-only-allow.conf missing (pass --patch-nginx to fix)")
 if not os.path.isfile(registry): changes.append("Create Application Registry for existing app")
 else: changes.append("Classify existing Registry; repair writable/malware flag if needed")
 print("  Planned         : "+("; ".join(changes) if changes else "No change required"))
@@ -262,11 +233,11 @@ PY
 }
 
 patch_compose() {
-    local compose_file="$1" service="$2"
-    python3 - "$compose_file" "$service" <<'PY'
+    local compose_file="$1" service="$2" skip_hardening="$3"
+    python3 - "$compose_file" "$service" "$skip_hardening" <<'PY'
 from pathlib import Path
 import re, sys
-path=Path(sys.argv[1]); service=sys.argv[2]
+path=Path(sys.argv[1]); service=sys.argv[2]; skip_hardening=sys.argv[3]=="1"
 text=path.read_text()
 lines=text.splitlines(keepends=True)
 
@@ -290,7 +261,13 @@ for i in range(start+1,len(lines)):
 block=''.join(lines[start+1:end])
 has_logging=bool(re.search(r'(?m)^    logging\s*:',block))
 has_health=bool(re.search(r'(?m)^    healthcheck\s*:',block))
+has_ro=bool(re.search(r'(?m)^    read_only\s*:',block))
+has_sec=bool(re.search(r'(?m)^    security_opt\s*:',block))
+has_tmpfs=bool(re.search(r'(?m)^    tmpfs\s*:',block))
+has_pids=bool(re.search(r'(?m)^    pids_limit\s*:',block))
+
 insert=[]
+status=[]
 if not has_logging:
     insert += [
         '    # Added by migrate-php-app.sh: bounded container stdout/stderr logs.\n',
@@ -301,6 +278,7 @@ if not has_logging:
         '        max-file: "5"\n',
         '\n',
     ]
+    status.append("logging=added")
 if not has_health:
     insert += [
         '    # Added by migrate-php-app.sh: basic PHP-FPM process/config check.\n',
@@ -312,12 +290,71 @@ if not has_health:
         '      start_period: 30s\n',
         '\n',
     ]
+    status.append("healthcheck=added")
+if not skip_hardening:
+    if not has_ro:
+        insert += [
+            '    # Added by migrate-php-app.sh: immutable container rootfs.\n',
+            '    read_only: true\n',
+        ]
+        status.append("read_only=added")
+    if not has_sec:
+        insert += [
+            '    # Added by migrate-php-app.sh: prevent privilege escalation.\n',
+            '    security_opt:\n',
+            '      - no-new-privileges:true\n',
+        ]
+        status.append("security_opt=added")
+    if not has_tmpfs:
+        insert += [
+            '    # Added by migrate-php-app.sh: restricted writable /tmp.\n',
+            '    tmpfs:\n',
+            '      - /tmp:rw,noexec,nosuid,size=128m\n',
+        ]
+        status.append("tmpfs=added")
+    if not has_pids:
+        insert += [
+            '    # Added by migrate-php-app.sh: fork-bomb mitigation.\n',
+            '    pids_limit: 100\n',
+        ]
+        status.append("pids_limit=added")
+    if any(k in "".join(status) for k in ("read_only=added", "security_opt=added", "tmpfs=added", "pids_limit=added")):
+        insert.append('\n')
+
 if insert:
     lines[start+1:start+1]=insert
     path.write_text(''.join(lines))
-print(("logging="+("existing" if has_logging else "added")+
-       ", healthcheck="+("existing" if has_health else "added")))
+print(", ".join(status) if status else "no-change")
 PY
+}
+
+patch_nginx_vhost() {
+    local app="$1" backup_app="$2"
+    local nginx_conf="${NGINX_AVAILABLE}/${app}.conf"
+    [[ -f "$nginx_conf" ]] || { warn "${app}: Nginx vhost tidak ditemukan (${nginx_conf}); lewati patch Nginx."; return 0; }
+    if grep -q 'waf-only-allow.conf' "$nginx_conf"; then
+        return 0
+    fi
+    cp -a "$nginx_conf" "${backup_app}/${app}.conf"
+    python3 - "$nginx_conf" "$NGINX_WAF_ALLOW_CONFIG" <<'PY'
+from pathlib import Path
+import re, sys
+path=Path(sys.argv[1]); waf_inc=sys.argv[2]
+text=path.read_text(encoding="utf-8")
+line_to_add=f"\n    # Anti Origin-Bypass: Added by migrate-php-app.sh\n    include {waf_inc};\n"
+m=re.search(r'(?m)^([ \t]*server_name[ \t]+[^;]+;)', text)
+if not m:
+    raise SystemExit("Directive server_name tidak ditemukan di vhost Nginx.")
+new_text=text[:m.end()]+line_to_add+text[m.end():]
+path.write_text(new_text, encoding="utf-8")
+PY
+    if ! nginx -t >/dev/null 2>&1; then
+        cp -a "${backup_app}/${app}.conf" "$nginx_conf"
+        warn "${app}: validasi nginx -t gagal setelah patch waf-only-allow.conf; vhost dipulihkan."
+        return 1
+    fi
+    log "${app}: waf-only-allow.conf berhasil disisipkan ke ${nginx_conf}."
+    return 0
 }
 
 write_registry() {
@@ -458,6 +495,10 @@ rollback_app() {
         cp -a "${app_backup}/registry-before.json" "$registry"
         log "Rollback ${app}: registry sebelum migrasi dipulihkan."
     fi
+    if [[ -f "${app_backup}/${app}.conf" ]]; then
+        cp -a "${app_backup}/${app}.conf" "${NGINX_AVAILABLE}/${app}.conf"
+        log "Rollback ${app}: vhost Nginx dipulihkan."
+    fi
     local marker="${app_backup}/registry-created.sha256"
     if [[ ! -f "${app_backup}/registry-before.json" && -f "$marker" && -f "$registry" ]]; then
         local expected actual
@@ -487,6 +528,9 @@ if [[ "$MODE" == "rollback" ]]; then
         done
         log "Rollback selesai. File dipulihkan: ${count}"
     fi
+    if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+        systemctl reload nginx >/dev/null 2>&1 || true
+    fi
     exit 0
 fi
 
@@ -508,6 +552,7 @@ changed=0
 failed=0
 skipped=0
 registry_created=0
+nginx_patched=0
 compose_up_ok=0
 compose_up_failed=0
 declare -a APPS_TO_UP=()
@@ -518,8 +563,9 @@ printf '\n============================================================\n'
 printf ' DOCKER-PHP BATCH MIGRATION SCAN v%s\n' "$SCRIPT_VERSION"
 printf ' Directory: %s\n' "$DOCKER_APPS_DIR"
 printf ' Mode     : %s\n' "$MODE"
+printf ' Hardening: %s\n' "$([[ "$SKIP_HARDENING" -eq 1 ]] && echo "skipped (--skip-hardening)" || echo "read_only, no-new-privileges, tmpfs, pids_limit")"
 printf ' Registry : create/validate/normalize (malware=false)\n'
-printf ' Nginx    : audit waf-only-allow.conf (read-only)\n'
+printf ' Nginx    : %s\n' "$([[ "$PATCH_NGINX" -eq 1 ]] && echo "patch waf-only-allow.conf (--patch-nginx)" || echo "audit waf-only-allow.conf (read-only)")"
 printf ' Agent    : not installed or modified by this script\n'
 printf '============================================================\n\n'
 
@@ -555,10 +601,16 @@ for app_dir in "$DOCKER_APPS_DIR"/*; do
         continue
     fi
 
-    need_patch="$(python3 - "$json" "$service" <<'PY'
+    need_patch="$(python3 - "$json" "$service" "$SKIP_HARDENING" <<'PY'
 import json,sys
 obj=json.loads(sys.argv[1]); svc=(obj.get("services") or {}).get(sys.argv[2]) or {}
-print("yes" if not svc.get("logging") or not svc.get("healthcheck") else "no")
+skip=sys.argv[3]=="1"
+missing=(not svc.get("logging") or not svc.get("healthcheck"))
+if not skip:
+    sec=any("no-new-privileges:true" in str(x) for x in (svc.get("security_opt") or []))
+    tmpfs_ok=any("/tmp" in str(x) for x in (svc.get("tmpfs") or []))
+    missing=missing or (svc.get("read_only") is not True) or (not sec) or (not tmpfs_ok) or (not svc.get("pids_limit"))
+print("yes" if missing else "no")
 PY
 )"
     backup_app="${BACKUP_DIR}/${app}"
@@ -567,7 +619,7 @@ PY
 
     if [[ "$need_patch" == "yes" ]]; then
         cp -a "$compose_file" "$backup_app/$(basename "$compose_file")"
-        if ! patch_compose "$compose_file" "$service"; then
+        if ! patch_out="$(patch_compose "$compose_file" "$service" "$SKIP_HARDENING")"; then
             cp -a "$backup_app/$(basename "$compose_file")" "$compose_file"
             warn "${app}: patch gagal; konfigurasi dipulihkan."
             FAILED_APPS+=("$app:patch")
@@ -583,10 +635,22 @@ PY
         fi
         ((changed+=1))
         APPS_TO_UP+=("$app")
-        log "${app}: Compose berhasil diperbarui dan divalidasi."
+        log "${app}: Compose diperbarui (${patch_out}) dan divalidasi."
     else
         cp -a "$compose_file" "$backup_app/$(basename "$compose_file")"
-        log "${app}: tidak membutuhkan perubahan Compose; container tidak perlu di-up ulang."
+        log "${app}: Compose sudah sesuai standar; container tidak perlu di-up ulang."
+    fi
+
+    if [[ "$PATCH_NGINX" -eq 1 ]]; then
+        if [[ -f "${NGINX_AVAILABLE}/${app}.conf" ]] && ! grep -q 'waf-only-allow.conf' "${NGINX_AVAILABLE}/${app}.conf"; then
+            if patch_nginx_vhost "$app" "$backup_app"; then
+                ((nginx_patched+=1))
+            else
+                FAILED_APPS+=("$app:nginx-patch")
+                ((failed+=1))
+                continue
+            fi
+        fi
     fi
 
     if ! json_after="$(compose_json "$compose_file")"; then
@@ -620,6 +684,16 @@ PY
 done
 
 if [[ "$MODE" == "apply" ]]; then
+    if [[ "$nginx_patched" -gt 0 ]]; then
+        if command -v systemctl >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+            if systemctl reload nginx; then
+                log "Nginx berhasil direload setelah patch ${nginx_patched} vhost."
+            else
+                warn "Reload Nginx gagal. Lakukan 'systemctl reload nginx' manual."
+            fi
+        fi
+    fi
+
     if [[ "$failed" -eq 0 ]]; then
         log "Semua konfigurasi Compose valid. Memulai tahap docker compose up -d."
         for app in "${APPS_TO_UP[@]}"; do
@@ -653,6 +727,7 @@ printf '============================================================\n'
 printf 'Directories scanned : %d\n' "$scanned"
 printf 'PHP applications    : %d\n' "$eligible"
 printf 'Compose changed     : %d\n' "$changed"
+printf 'Nginx patched       : %d\n' "$nginx_patched"
 printf 'Registry created    : %d\n' "$registry_created"
 if [[ "$MODE" == "apply" ]]; then
     printf 'Compose up success  : %d\n' "$compose_up_ok"
@@ -671,14 +746,14 @@ printf '============================================================\n'
 
 if [[ "$MODE" == "apply" ]]; then
     python3 - "$REPORT_JSON" "$SCRIPT_VERSION" "$TIMESTAMP" "$DOCKER_APPS_DIR" \
-        "$scanned" "$eligible" "$changed" "$registry_created" "$compose_up_ok" \
-        "$compose_up_failed" "$skipped" "$failed" "$BACKUP_DIR" \
+        "$scanned" "$eligible" "$changed" "$nginx_patched" "$registry_created" \
+        "$compose_up_ok" "$compose_up_failed" "$skipped" "$failed" "$BACKUP_DIR" \
         "$(printf '%s\n' "${VALIDATED_APPS[@]}")" \
         "$(printf '%s\n' "${APPS_TO_UP[@]}")" \
         "$(printf '%s\n' "${FAILED_APPS[@]}")" <<'PY'
 import json, sys
-(path, version, timestamp, root, scanned, eligible, changed, registry,
- up_ok, up_failed, skipped, failed, backup, validated, queued, failures) = sys.argv[1:]
+(path, version, timestamp, root, scanned, eligible, changed, nginx_patched,
+ registry, up_ok, up_failed, skipped, failed, backup, validated, queued, failures) = sys.argv[1:]
 def lines(value):
     return [x for x in value.splitlines() if x]
 data = {
@@ -691,6 +766,7 @@ data = {
     "directories_scanned": int(scanned),
     "php_applications": int(eligible),
     "compose_changed": int(changed),
+    "nginx_patched": int(nginx_patched),
     "registry_created": int(registry),
     "compose_up_success": int(up_ok),
     "compose_up_failed": int(up_failed),
@@ -710,4 +786,3 @@ PY
 fi
 
 [[ "$failed" -eq 0 ]]
-```[cite: 14]

@@ -13,7 +13,7 @@ VERSION_FILE="${APP_ROOT}/.version"
 if [[ -f "$VERSION_FILE" ]]; then
     SCRIPT_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 else
-    SCRIPT_VERSION="1.1.3"
+    SCRIPT_VERSION="1.7.3"
 fi
 
 REDIS_IMAGE="local/redis:7.4"
@@ -230,13 +230,27 @@ create_instance() {
     [[ "$password" != *$'\n'* && "$password" != *$'\r'* ]] ||
         die "Password tidak boleh mengandung newline."
 
+    # Escape single quotes for safe single-quoted .env assignment
+    local escaped_password="${password//\'/\'\\\'\'}"
+
     info "Membuat direktori instance..."
     mkdir -p "$dir" "$data/data"
     chmod 750 "$dir" "$data"
     chmod 700 "$data/data"
 
+    # Rollback newly created directories if Compose validation or startup fails
+    cleanup_failed_create() {
+        warn "Membersihkan direktori instance '$name' karena proses create gagal..."
+        docker compose \
+            --project-name "redis-${name}" \
+            --env-file "$dir/.env" \
+            -f "$dir/docker-compose.yml" \
+            down --remove-orphans >/dev/null 2>&1 || true
+        rm -rf -- "$dir" "$data"
+    }
+
     cat > "$dir/.env" <<EOF
-REDIS_PASSWORD=${password}
+REDIS_PASSWORD='${escaped_password}'
 REDIS_IMAGE=${REDIS_IMAGE}
 REDIS_MEMORY=${memory}
 REDIS_POLICY=${policy}
@@ -330,18 +344,24 @@ networks:
 EOF
 
     info "Validasi Docker Compose..."
-    docker compose \
+    if ! docker compose \
         --project-name "redis-${name}" \
         --env-file "$dir/.env" \
         -f "$dir/docker-compose.yml" \
-        config >/dev/null || die "Validasi Docker Compose gagal."
+        config >/dev/null; then
+        cleanup_failed_create
+        die "Validasi Docker Compose gagal."
+    fi
 
     info "Menjalankan Redis instance..."
-    docker compose \
+    if ! docker compose \
         --project-name "redis-${name}" \
         --env-file "$dir/.env" \
         -f "$dir/docker-compose.yml" \
-        up -d || die "Gagal menjalankan Redis."
+        up -d; then
+        cleanup_failed_create
+        die "Gagal menjalankan Redis."
+    fi
 
     success "Redis instance '$name' berhasil dibuat."
 
@@ -422,6 +442,43 @@ backup_instance() {
 
     archive="${backup_dir}/redis-${name}-$(date +%Y%m%d-%H%M%S).tar.gz"
 
+    local container_state
+    container_state="$(docker inspect -f '{{.State.Status}}' "redis-$name" 2>/dev/null || echo "not-running")"
+
+    # Attempt zero-downtime hot backup via BGSAVE when container is running
+    if [[ "$container_state" == "running" ]]; then
+        local before_save after_save waited=0
+        before_save="$(docker exec "redis-$name" sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli LASTSAVE' 2>/dev/null || true)"
+
+        if [[ -n "$before_save" ]] && docker exec "redis-$name" sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli BGSAVE' >/dev/null 2>&1; then
+            info "Menunggu Redis BGSAVE selesai (tanpa menghentikan container)..."
+            while (( waited < 60 )); do
+                sleep 1
+                ((waited+=1))
+                after_save="$(docker exec "redis-$name" sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli LASTSAVE' 2>/dev/null || true)"
+                if [[ -n "$after_save" && "$after_save" != "$before_save" ]]; then
+                    break
+                fi
+            done
+
+            if [[ -n "${after_save:-}" && "$after_save" != "$before_save" ]]; then
+                if tar -czf "$archive" -C "$data" data; then
+                    chmod 600 "$archive"
+                    success "Hot backup berhasil (zero downtime): $archive"
+                    return 0
+                else
+                    rm -f -- "$archive"
+                    warn "Pengarsipan hot backup gagal; mencoba metode stop/start..."
+                fi
+            else
+                warn "BGSAVE timeout atau tidak selesai; mencoba metode stop/start..."
+            fi
+        else
+            warn "BGSAVE gagal dipicu; mencoba metode stop/start..."
+        fi
+    fi
+
+    # Fallback: offline backup (stop -> tar -> start)
     info "Menghentikan Redis sementara untuk backup..."
     compose "$name" stop
 
@@ -429,6 +486,7 @@ backup_instance() {
         chmod 600 "$archive"
         success "Backup berhasil: $archive"
     else
+        rm -f -- "$archive"
         compose "$name" start || true
         die "Backup gagal."
     fi

@@ -31,6 +31,10 @@ REDIS_NETWORK="docker-php-redis"
 REDIS_CONFIG_DIR="/opt/docker-redis/${REDIS_INSTANCE}"
 REDIS_ENV_FILE="${REDIS_CONFIG_DIR}/.env"
 
+# Docker-PHP application registry (consumed by DefenseOps/Wazuh collectors).
+MONITORING_ROOT="/var/lib/docker-php/monitoring"
+MONITORING_APPLICATIONS_DIR="${MONITORING_ROOT}/applications"
+
 
 # ==============================================================================
 # USAGE
@@ -40,27 +44,35 @@ usage() {
     cat <<USAGE
 
 ${SCRIPT_NAME} v${SCRIPT_VERSION}
-Standard PHP-FPM Docker application generator
+Standard PHP-FPM and Django Docker application generator
 
-Usage:
-  $0 --name <app-name> --php <php-version> --framework <framework> --domain <domain-name> [--max-body <size>] [--enable-feature <feature1,feature2,...>] [--enable-redis]
+Usage (PHP-FPM):
+  $0 --name <app-name> --php <php-version> --framework <laravel|ci|generic> --domain <domain-name> [--max-body <size>] [--enable-feature <feature1,feature2,...>] [--enable-redis]
+
+Usage (Django):
+  $0 --name <app-name> --framework django --domain <domain-name> --source <abs-path> --wsgi <module:app> --env-file <abs-path> [--max-body <size>]
 
 Required options:
   --name          Nama aplikasi / identifier internal.
-  --php           Versi PHP-FPM: 7.4 | 8.2 | 8.3 | 8.4 | 8.5
   --framework     Framework: laravel | ci | generic | django
   --domain        Domain yang digunakan oleh Nginx.
+
+PHP-FPM options:
+  --php           Versi PHP-FPM: 7.4 | 8.2 | 8.3 | 8.4 | 8.5 (wajib untuk PHP).
+  --enable-feature Fitur PHP berisiko yang diizinkan, dipisahkan koma.
+                  Pilihan: exec, system, shell_exec, passthru, popen, proc_open.
+                  Default: semua fitur tersebut dinonaktifkan.
+  --enable-redis  Aktifkan integrasi Redis untuk aplikasi (PHP 8.2-8.5).
+                  PHP 7.4 tidak mendukung opsi ini. Default: nonaktif.
+
+Django options:
+  --source        Path absolut source code Django (harus berisi manage.py & requirements.txt).
+  --wsgi          Target WSGI Gunicorn (contoh: config.wsgi:application).
+  --env-file      Path absolut file environment (.env) untuk container Django.
 
 Optional options:
   --max-body      Batas ukuran HTTP request body Nginx (default: 8m).
                   Contoh: 512k, 8m, 16m, 1g.
-  --enable-feature Fitur PHP berisiko yang diizinkan, dipisahkan koma.
-                  Pilihan: exec, system, shell_exec, passthru, popen, proc_open.
-                  Default: semua fitur tersebut dinonaktifkan.
-                  Contoh: --enable-feature exec,proc_open
-  --enable-redis  Aktifkan integrasi Redis untuk aplikasi (PHP 8.2-8.5).
-                  PHP 7.4 tidak mendukung opsi ini. Default: nonaktif.
-                  Menggunakan instance shared pada network docker-php-redis.
   -h, --help      Tampilkan bantuan.
   -V, --version   Tampilkan versi script.
 
@@ -71,14 +83,10 @@ Examples:
   $0 --name laravelapp --php 8.4 --framework laravel --domain laravel.example.go.id --max-body 32m
   $0 --name worker --php 8.3 --framework generic --domain worker.example.go.id --enable-feature exec,proc_open
 
-Database:
+Database (PHP-FPM):
   Script mendukung MySQL maupun MariaDB.
-  Client yang tersedia digunakan secara otomatis:
-    mariadb
-    mysql
-
-  Driver aplikasi tetap:
-    DB_CONNECTION=mysql
+  Client yang tersedia digunakan secara otomatis: mariadb / mysql.
+  Driver aplikasi tetap: DB_CONNECTION=mysql.
 
 USAGE
     exit 0
@@ -122,7 +130,9 @@ create_django_app() {
     local deploy="/opt/docker-apps/$APP_NAME"
     local vhost="$NGINX_AVAILABLE/$APP_NAME.conf"
     local link="$NGINX_ENABLED/$APP_NAME.conf"
-    local target postgres_mount=""
+    local registry_file="$MONITORING_APPLICATIONS_DIR/$APP_NAME.json"
+    local registry_tmp target postgres_mount=""
+
     [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "Nama aplikasi Django tidak valid."
     [[ -z "$PHP_VERSION" && "$SEEN_ENABLE_FEATURE" == 0 && "$ENABLE_REDIS" == false ]] || die "Opsi PHP/Redis tidak berlaku untuk Django."
     [[ "$DJANGO_SOURCE" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_SOURCE/manage.py" && -f "$DJANGO_SOURCE/requirements.txt" ]] || die "--source harus berisi manage.py dan requirements.txt."
@@ -132,9 +142,11 @@ create_django_app() {
     docker image inspect local/django:3.14 >/dev/null || die "Jalankan scripts/build-image.sh django."
     [[ -f "$NGINX_WAF_ALLOW_CONFIG" && -f "$NGINX_REALIP_CONFIG" ]] || die "Konfigurasi WAF dan Real IP wajib tersedia."
     nginx -t || die "Konfigurasi awal Nginx tidak valid."
-    for target in "$root" "$deploy" "$vhost" "$link"; do
+
+    for target in "$root" "$deploy" "$vhost" "$link" "$registry_file"; do
         [[ ! -e "$target" && ! -L "$target" ]] || die "Target sudah ada: $target"
     done
+
     if [[ -d /var/run/postgresql ]]; then
         postgres_mount="      - /var/run/postgresql:/var/run/postgresql:ro"
     fi
@@ -143,8 +155,9 @@ create_django_app() {
     install -d -m 0750 "$deploy/build"
     install -d -o 10001 -g www-data -m 2750 "$root/run"
     install -d -o 10001 -g www-data -m 2750 "$root/static" "$root/media"
-    install -m 0600 "$DJANGO_ENV" "$deploy/app.env"
-    install -m 0644 "$DJANGO_SOURCE/requirements.txt" "$deploy/build/requirements.txt"
+    install -o root -g root -m 0600 "$DJANGO_ENV" "$deploy/app.env"
+    install -o root -g root -m 0644 "$DJANGO_SOURCE/requirements.txt" "$deploy/build/requirements.txt"
+
     cat > "$deploy/build/Dockerfile" <<'EOF'
 FROM local/django:3.14
 USER root
@@ -165,16 +178,37 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/django/app.sock && kill -0 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    environment:
+      TZ: Asia/Jakarta
     env_file:
       - ./app.env
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,size=128m
     volumes:
       - "$DJANGO_SOURCE:/app:ro"
       - "$root/run:/run/django"
       - "$root/static:/srv/static"
       - "$root/media:/srv/media"
 $postgres_mount
+    cpus: "2.0"
+    mem_limit: 1g
+    pids_limit: 100
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    stop_grace_period: 30s
     command:
       - python
       - -m
@@ -191,13 +225,30 @@ EOF
 server {
     listen 80;
     server_name $DOMAIN_NAME;
+
+    # Anti Origin-Bypass: HANYA izinkan trafik dari localhost & IP Brebes-WAF
     include $NGINX_WAF_ALLOW_CONFIG;
+
     client_max_body_size $CLIENT_MAX_BODY_SIZE;
     access_log /var/log/nginx/$APP_NAME.access.log;
     error_log /var/log/nginx/$APP_NAME.error.log warn;
 
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    set \$forwarded_proto \$http_x_forwarded_proto;
+    if (\$forwarded_proto = "") {
+        set \$forwarded_proto \$scheme;
+    }
+
     location /static/ {
         alias $root/static/;
+        autoindex off;
+    }
+
+    location /media/ {
+        alias $root/media/;
         autoindex off;
     }
 
@@ -206,10 +257,22 @@ server {
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$remote_addr;
-        proxy_set_header X-Forwarded-Proto \$http_x_forwarded_proto;
+        proxy_set_header X-Forwarded-Proto \$forwarded_proto;
+    }
+
+    location ~ /\.(?!well-known).* {
+        deny all;
+    }
+
+    location ~* \.(env|ini|log|sql|bak|backup|old|orig|save|swp)$ {
+        deny all;
     }
 }
 EOF
+
+    chmod 0644 "$deploy/docker-compose.yml" "$vhost"
+    chown root:root "$deploy/docker-compose.yml" "$vhost"
+
     docker compose -f "$deploy/docker-compose.yml" config --quiet || die "Compose Django tidak valid."
     docker compose -f "$deploy/docker-compose.yml" build || die "Build gagal. Konfigurasi tersedia di $deploy."
     ln -s "$vhost" "$link"
@@ -217,7 +280,36 @@ EOF
         rm -f -- "$link"
         die "Validasi Nginx gagal. Symlink Django dilepas."
     fi
-    log "Django diprovisikan di $deploy. Jalankan migrasi dan collectstatic sebelum memulai container."
+
+    # Application Registry (Wazuh/DefenseOps compatible, malware flag false)
+    install -d -o root -g root -m 0750 "$MONITORING_APPLICATIONS_DIR"
+    registry_tmp="$(mktemp "${MONITORING_APPLICATIONS_DIR}/.${APP_NAME}.XXXXXX")"
+    cat > "$registry_tmp" <<EOF
+{
+  "integration": "docker-django",
+  "application": "${APP_NAME}",
+  "container": "${APP_NAME}-django",
+  "python_version": "3.14",
+  "framework": "django",
+  "source": "${DJANGO_SOURCE}",
+  "writable": "${root}/media",
+  "compose": "${deploy}/docker-compose.yml",
+  "nginx_config": "${vhost}",
+  "monitoring": {
+    "fim": true,
+    "docker_health": true,
+    "security": true,
+    "malware": false,
+    "php_fpm": false
+  }
+}
+EOF
+    chown root:root "$registry_tmp"
+    chmod 0640 "$registry_tmp"
+    mv -f "$registry_tmp" "$registry_file"
+
+    log "Django diprovisikan di $deploy (Registry: $registry_file)."
+    log "Jalankan migrasi dan collectstatic sebelum memulai container, lalu reload Nginx."
 }
 
 DJANGO_SOURCE=""
@@ -462,9 +554,6 @@ FPM_CONFIG="${DOCKER_APP_ROOT}/zz-custom.conf"
 PHP_SECURITY_CONFIG="${DOCKER_APP_ROOT}/zz-security.ini"
 COMPOSE_FILE="${DOCKER_APP_ROOT}/docker-compose.yml"
 
-# Docker-PHP application registry (consumed by DefenseOps/Wazuh collectors).
-MONITORING_ROOT="/var/lib/docker-php/monitoring"
-MONITORING_APPLICATIONS_DIR="${MONITORING_ROOT}/applications"
 APP_REGISTRY_FILE="${MONITORING_APPLICATIONS_DIR}/${APP_NAME}.json"
 
 NGINX_FILE="${NGINX_AVAILABLE}/${APP_NAME}.conf"
