@@ -54,8 +54,11 @@ Standard PHP-FPM and Django Docker application generator
 Usage (PHP-FPM):
   $0 --name <app-name> --php <php-version> --framework <laravel|ci|generic> --domain <domain-name> [--max-body <size>] [--enable-feature <feature1,feature2,...>] [--enable-redis]
 
-Usage (Django):
+Usage (Django - dari folder lokal):
   $0 --name <app-name> --framework django --domain <domain-name> --source <abs-path> --wsgi <module:app> [--env-file <abs-path>] [--max-body <size>]
+
+Usage (Django - dari repository Git):
+  $0 --name <app-name> --framework django --domain <domain-name> --repo <git-url> [--branch <branch>] --wsgi <module:app> [--env-file <abs-path>] [--max-body <size>]
 
 Required options:
   --name          Nama aplikasi / identifier internal.
@@ -71,9 +74,12 @@ PHP-FPM options:
                   PHP 7.4 tidak mendukung opsi ini. Default: nonaktif.
 
 Django options:
-  --source        Path absolut source code Django (harus berisi manage.py, requirements.txt, dan .env.example).
+  --source        Path absolut source code Django (disalin ke /var/apps/<app>/app kecuali sudah di sana).
+  --repo          URL repository Git untuk di-clone langsung ke /var/apps/<app>/app.
+                  (Pilih salah satu: --source ATAU --repo)
+  --branch        (Opsional) Branch Git saat menggunakan --repo.
   --wsgi          Target WSGI Gunicorn (contoh: config.wsgi:application).
-  --env-file      (Opsional) Override template .env dari path lain selain <source>/.env.example.
+  --env-file      (Opsional) Override template .env dari path lain selain <app>/app/.env.example.
 
 Optional options:
   --max-body      Batas ukuran HTTP request body Nginx (default: 8m).
@@ -82,11 +88,10 @@ Optional options:
   -V, --version   Tampilkan versi script.
 
 Examples:
+  $0 --name connector --framework django --domain connector.example.go.id --repo https://github.com/org/connector.git --branch main --wsgi config.wsgi:application
   $0 --name connector --framework django --domain connector.example.go.id --source /srv/connector --wsgi config.wsgi:application
   $0 --name myapp --php 8.3 --framework generic --domain app.example.go.id
-  $0 --name myapp --php 8.3 --framework generic --domain app.example.go.id --max-body 16m
   $0 --name laravelapp --php 8.4 --framework laravel --domain laravel.example.go.id --max-body 32m
-  $0 --name worker --php 8.3 --framework generic --domain worker.example.go.id --enable-feature exec,proc_open
 
 Database:
   Script otomatis mendeteksi engine database aktif di VM (MariaDB/MySQL atau PostgreSQL).
@@ -175,6 +180,12 @@ fi
 
 create_django_app() {
     local root="/var/apps/$APP_NAME"
+    local app_dir="$root/app"
+    local media_dir="$root/data/media"
+    local static_dir="$root/data/static"
+    local logs_dir="$root/logs"
+    local run_dir="$root/run"
+    local backup_dir="$root/backup"
     local deploy="/opt/docker-apps/$APP_NAME"
     local vhost="$NGINX_AVAILABLE/$APP_NAME.conf"
     local link="$NGINX_ENABLED/$APP_NAME.conf"
@@ -185,31 +196,55 @@ create_django_app() {
     local registry_tmp target postgres_mount=""
     local network_subnet network_gateway network_cidr network_base oct1 oct2 oct3 oct4 db_host_pattern
     local db_password db_password_sql db_url db_exists db_user_exists
+    local pre_cloned_inplace=0
 
     [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "Nama aplikasi Django tidak valid."
     [[ -z "$PHP_VERSION" && "$SEEN_ENABLE_FEATURE" == 0 && "$ENABLE_REDIS" == false ]] || die "Opsi PHP/Redis tidak berlaku untuk Django."
-    [[ "$DJANGO_SOURCE" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_SOURCE/manage.py" && -f "$DJANGO_SOURCE/requirements.txt" ]] \
-        || die "--source harus berisi manage.py dan requirements.txt."
     [[ "$DJANGO_WSGI" =~ ^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+:[a-zA-Z_][a-zA-Z0-9_]*$ ]] \
         || die "Gunakan --wsgi config.wsgi:application."
+
+    # Validate mutually exclusive --source vs --repo
+    if [[ -n "$DJANGO_SOURCE" && -n "$DJANGO_REPO" ]]; then
+        die "Gunakan salah satu: --source ATAU --repo, tidak boleh keduanya."
+    fi
+    if [[ -z "$DJANGO_SOURCE" && -z "$DJANGO_REPO" ]]; then
+        die "Django memerlukan --source <abs-path> atau --repo <git-url>."
+    fi
+    if [[ -n "$DJANGO_BRANCH" && -z "$DJANGO_REPO" ]]; then
+        die "Opsi --branch hanya dapat digunakan bersama --repo."
+    fi
+
+    if [[ -n "$DJANGO_SOURCE" ]]; then
+        [[ "$DJANGO_SOURCE" =~ ^/[a-zA-Z0-9._/-]+$ && -d "$DJANGO_SOURCE" ]] \
+            || die "--source harus berupa direktori dengan path absolut yang valid."
+        if [[ "$(realpath -m "$DJANGO_SOURCE")" == "$(realpath -m "$app_dir")" ]]; then
+            pre_cloned_inplace=1
+        fi
+    fi
 
     if [[ -n "$DJANGO_ENV" ]]; then
         [[ "$DJANGO_ENV" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_ENV" ]] \
             || die "--env-file harus berupa file dengan path absolut."
-        env_template="$DJANGO_ENV"
-    else
-        [[ -f "$DJANGO_SOURCE/.env.example" ]] \
-            || die "File template tidak ditemukan: $DJANGO_SOURCE/.env.example (atau berikan --env-file)."
-        env_template="$DJANGO_SOURCE/.env.example"
     fi
 
     command -v docker >/dev/null && docker compose version >/dev/null || die "Docker Compose tidak tersedia."
     command -v python3 >/dev/null 2>&1 || die "python3 tidak ditemukan."
+    if [[ -n "$DJANGO_REPO" ]]; then
+        command -v git >/dev/null 2>&1 || die "git tidak ditemukan."
+    fi
     docker image inspect local/django:3.14 >/dev/null || die "Jalankan scripts/build-image.sh django."
     [[ -f "$NGINX_WAF_ALLOW_CONFIG" && -f "$NGINX_REALIP_CONFIG" ]] || die "Konfigurasi WAF dan Real IP wajib tersedia."
     nginx -t || die "Konfigurasi awal Nginx tidak valid."
 
-    for target in "$root" "$deploy" "$vhost" "$link" "$registry_file"; do
+    # Conflict check (allow $root only when user already cloned directly into $app_dir)
+    if [[ "$pre_cloned_inplace" -eq 0 ]]; then
+        [[ ! -e "$root" && ! -L "$root" ]] || die "Target sudah ada: $root"
+    else
+        for target in "$root/data" "$logs_dir" "$run_dir" "$backup_dir"; do
+            [[ ! -e "$target" && ! -L "$target" ]] || die "Target sudah ada: $target"
+        done
+    fi
+    for target in "$deploy" "$vhost" "$link" "$registry_file"; do
         [[ ! -e "$target" && ! -L "$target" ]] || die "Target sudah ada: $target"
     done
 
@@ -233,6 +268,37 @@ create_django_app() {
         if [[ -d /var/run/postgresql ]]; then
             postgres_mount="      - /var/run/postgresql:/var/run/postgresql:ro"
         fi
+    fi
+
+    # Prepare directory layout: /var/apps/<app>/{app,data/media,data/static,logs,run,backup}
+    install -d -m 0755 "$root" "$deploy" "$root/data" "$backup_dir"
+    if [[ -n "$DJANGO_REPO" ]]; then
+        log "Meng-clone repository ${DJANGO_REPO} ke ${app_dir}..."
+        if [[ -n "$DJANGO_BRANCH" ]]; then
+            git clone --depth 1 --branch "$DJANGO_BRANCH" "$DJANGO_REPO" "$app_dir" \
+                || die "Gagal clone repository: ${DJANGO_REPO} (branch: ${DJANGO_BRANCH})"
+        else
+            git clone --depth 1 "$DJANGO_REPO" "$app_dir" \
+                || die "Gagal clone repository: ${DJANGO_REPO}"
+        fi
+    elif [[ "$pre_cloned_inplace" -eq 0 ]]; then
+        log "Menyalin source dari ${DJANGO_SOURCE} ke ${app_dir}..."
+        install -d -m 0755 "$app_dir"
+        cp -a "${DJANGO_SOURCE}/." "${app_dir}/" || die "Gagal menyalin source ke ${app_dir}."
+    else
+        log "Menggunakan source yang sudah ada di ${app_dir}..."
+    fi
+
+    # Validate Django project files in /var/apps/<app>/app
+    [[ -f "$app_dir/manage.py" && -f "$app_dir/requirements.txt" ]] \
+        || die "Source di ${app_dir} harus berisi manage.py dan requirements.txt."
+
+    if [[ -n "$DJANGO_ENV" ]]; then
+        env_template="$DJANGO_ENV"
+    else
+        [[ -f "$app_dir/.env.example" ]] \
+            || die "File template tidak ditemukan: ${app_dir}/.env.example (atau berikan --env-file)."
+        env_template="$app_dir/.env.example"
     fi
 
     # Create Docker network to determine host gateway IP for database access
@@ -280,12 +346,10 @@ SQL
         log "Database PostgreSQL '${APP_NAME}' dan user '${APP_NAME}' berhasil dibuat."
     fi
 
-    # Create host directories (including writable upload/media and logs)
-    install -d -m 0755 "$root" "$deploy"
+    # Create writable subdirectories
     install -d -m 0750 "$deploy/build"
-    install -d -o 10001 -g www-data -m 2750 "$root/run"
-    install -d -o 10001 -g www-data -m 2750 "$root/static" "$root/media" "$root/logs"
-    install -o root -g root -m 0644 "$DJANGO_SOURCE/requirements.txt" "$deploy/build/requirements.txt"
+    install -d -o 10001 -g www-data -m 2750 "$run_dir" "$static_dir" "$media_dir" "$logs_dir"
+    install -o root -g root -m 0644 "$app_dir/requirements.txt" "$deploy/build/requirements.txt"
 
     # Build app.env from .env.example (or --env-file) with generated DB credentials & writable paths
     python3 - "$env_template" "$deploy/app.env" \
@@ -385,11 +449,11 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=128m
     volumes:
-      - "$DJANGO_SOURCE:/app:ro"
-      - "$root/run:/run/django"
-      - "$root/static:/srv/static"
-      - "$root/media:/srv/media"
-      - "$root/logs:/var/log/app:rw"
+      - "$app_dir:/app:ro"
+      - "$run_dir:/run/django"
+      - "$static_dir:/srv/static"
+      - "$media_dir:/srv/media"
+      - "$logs_dir:/var/log/app:rw"
 $postgres_mount
     cpus: "2.0"
     mem_limit: 1g
@@ -440,17 +504,17 @@ server {
     }
 
     location /static/ {
-        alias $root/static/;
+        alias $static_dir/;
         autoindex off;
     }
 
     location /media/ {
-        alias $root/media/;
+        alias $media_dir/;
         autoindex off;
     }
 
     location / {
-        proxy_pass http://unix:$root/run/app.sock;
+        proxy_pass http://unix:$run_dir/app.sock;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$remote_addr;
@@ -478,7 +542,7 @@ EOF
         die "Validasi Nginx gagal. Symlink Django dilepas."
     fi
 
-    # Application Registry (Wazuh/DefenseOps compatible, malware flag false)
+    # Application Registry (Wazuh/DefenseOps compatible)
     install -d -o root -g root -m 0750 "$MONITORING_APPLICATIONS_DIR"
     registry_tmp="$(mktemp "${MONITORING_APPLICATIONS_DIR}/.${APP_NAME}.XXXXXX")"
     cat > "$registry_tmp" <<EOF
@@ -489,8 +553,8 @@ EOF
   "python_version": "3.14",
   "framework": "django",
   "db_engine": "${DB_ENGINE}",
-  "source": "${DJANGO_SOURCE}",
-  "writable": ["${root}/media", "${root}/logs"],
+  "source": "${app_dir}",
+  "writable": ["${media_dir}", "${logs_dir}"],
   "compose": "${deploy}/docker-compose.yml",
   "nginx_config": "${vhost}",
   "monitoring": {
@@ -515,10 +579,12 @@ Ringkasan
 ============================================================
 Application  : ${APP_NAME} (django / Python 3.14)
 Domain       : ${DOMAIN_NAME} (WAF-only: ${NGINX_WAF_ALLOW_CONFIG})
-Source (RO)  : ${DJANGO_SOURCE}
-Media/Upload : ${root}/media (container: /srv/media)
-Static       : ${root}/static (container: /srv/static)
-Logs         : ${root}/logs (container: /var/log/app)
+Source (RO)  : ${app_dir} (container: /app)
+Media/Upload : ${media_dir} (container: /srv/media)
+Static       : ${static_dir} (container: /srv/static)
+Logs         : ${logs_dir} (container: /var/log/app)
+Socket/Run   : ${run_dir} (container: /run/django)
+Backup       : ${backup_dir}
 Env Template : ${env_template}
 App Env      : ${deploy}/app.env
 DB Engine    : ${DB_ENGINE} (${network_gateway}:${DB_PORT})
@@ -545,6 +611,8 @@ SUMMARY
 # ==============================================================================
 
 DJANGO_SOURCE=""
+DJANGO_REPO=""
+DJANGO_BRANCH=""
 DJANGO_WSGI=""
 DJANGO_ENV=""
 APP_NAME=""
@@ -573,10 +641,12 @@ while [[ $# -gt 0 ]]; do
             [[ "$SEEN_PHP" -eq 0 ]] || die "Opsi --php tidak boleh diulang."
             PHP_VERSION="$2"; SEEN_PHP=1; shift 2
             ;;
-        --source|--wsgi|--env-file)
+        --source|--repo|--branch|--wsgi|--env-file)
             [[ $# -ge 2 && -n "${2:-}" && "$2" != --* ]] || die "Opsi $1 memerlukan nilai."
             case "$1" in
                 --source) [[ -z "$DJANGO_SOURCE" ]] || die "--source diulang."; DJANGO_SOURCE="$2" ;;
+                --repo) [[ -z "$DJANGO_REPO" ]] || die "--repo diulang."; DJANGO_REPO="$2" ;;
+                --branch) [[ -z "$DJANGO_BRANCH" ]] || die "--branch diulang."; DJANGO_BRANCH="$2" ;;
                 --wsgi) [[ -z "$DJANGO_WSGI" ]] || die "--wsgi diulang."; DJANGO_WSGI="$2" ;;
                 --env-file) [[ -z "$DJANGO_ENV" ]] || die "--env-file diulang."; DJANGO_ENV="$2" ;;
             esac
@@ -660,7 +730,7 @@ if [[ "$FRAMEWORK" == "django" ]]; then
     exit 0
 fi
 
-[[ -z "$DJANGO_SOURCE" && -z "$DJANGO_WSGI" && -z "$DJANGO_ENV" ]] || die "Opsi Django tidak berlaku untuk PHP."
+[[ -z "$DJANGO_SOURCE" && -z "$DJANGO_REPO" && -z "$DJANGO_BRANCH" && -z "$DJANGO_WSGI" && -z "$DJANGO_ENV" ]] || die "Opsi Django tidak berlaku untuk PHP."
 [[ -n "$PHP_VERSION" ]] || die "Opsi --php wajib diisi."
 
 # Security baseline: disable process-execution functions unless explicitly allowed.
