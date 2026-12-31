@@ -35,6 +35,11 @@ REDIS_ENV_FILE="${REDIS_CONFIG_DIR}/.env"
 MONITORING_ROOT="/var/lib/docker-php/monitoring"
 MONITORING_APPLICATIONS_DIR="${MONITORING_ROOT}/applications"
 
+# Detected database engine globals
+DB_ENGINE=""
+DB_PORT=""
+DATABASE_CLIENT=""
+
 
 # ==============================================================================
 # USAGE
@@ -50,7 +55,7 @@ Usage (PHP-FPM):
   $0 --name <app-name> --php <php-version> --framework <laravel|ci|generic> --domain <domain-name> [--max-body <size>] [--enable-feature <feature1,feature2,...>] [--enable-redis]
 
 Usage (Django):
-  $0 --name <app-name> --framework django --domain <domain-name> --source <abs-path> --wsgi <module:app> --env-file <abs-path> [--max-body <size>]
+  $0 --name <app-name> --framework django --domain <domain-name> --source <abs-path> --wsgi <module:app> [--env-file <abs-path>] [--max-body <size>]
 
 Required options:
   --name          Nama aplikasi / identifier internal.
@@ -66,9 +71,9 @@ PHP-FPM options:
                   PHP 7.4 tidak mendukung opsi ini. Default: nonaktif.
 
 Django options:
-  --source        Path absolut source code Django (harus berisi manage.py & requirements.txt).
+  --source        Path absolut source code Django (harus berisi manage.py, requirements.txt, dan .env.example).
   --wsgi          Target WSGI Gunicorn (contoh: config.wsgi:application).
-  --env-file      Path absolut file environment (.env) untuk container Django.
+  --env-file      (Opsional) Override template .env dari path lain selain <source>/.env.example.
 
 Optional options:
   --max-body      Batas ukuran HTTP request body Nginx (default: 8m).
@@ -77,20 +82,20 @@ Optional options:
   -V, --version   Tampilkan versi script.
 
 Examples:
-  $0 --name connector --framework django --domain connector.example.go.id --source /srv/connector --wsgi config.wsgi:application --env-file /etc/connector.env
+  $0 --name connector --framework django --domain connector.example.go.id --source /srv/connector --wsgi config.wsgi:application
   $0 --name myapp --php 8.3 --framework generic --domain app.example.go.id
   $0 --name myapp --php 8.3 --framework generic --domain app.example.go.id --max-body 16m
   $0 --name laravelapp --php 8.4 --framework laravel --domain laravel.example.go.id --max-body 32m
   $0 --name worker --php 8.3 --framework generic --domain worker.example.go.id --enable-feature exec,proc_open
 
-Database (PHP-FPM):
-  Script mendukung MySQL maupun MariaDB.
-  Client yang tersedia digunakan secara otomatis: mariadb / mysql.
-  Driver aplikasi tetap: DB_CONNECTION=mysql.
+Database:
+  Script otomatis mendeteksi engine database aktif di VM (MariaDB/MySQL atau PostgreSQL).
+  Untuk Django, script membuat database & user baru lalu mengisi app.env dari .env.example.
 
 USAGE
     exit 0
 }
+
 
 # ==============================================================================
 # LOGGING
@@ -111,6 +116,45 @@ die() {
 
 
 # ==============================================================================
+# DATABASE ENGINE AUTO-DETECTION
+# ==============================================================================
+
+detect_db_engine() {
+    local has_mariadb=0
+    local has_postgres=0
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl is-active --quiet mariadb 2>/dev/null && has_mariadb=1
+        systemctl is-active --quiet mysql 2>/dev/null && has_mariadb=1
+        systemctl is-active --quiet postgresql 2>/dev/null && has_postgres=1
+    fi
+
+    if [[ "$has_mariadb" -eq 1 && "$has_postgres" -eq 1 ]]; then
+        die "Terdeteksi MariaDB/MySQL dan PostgreSQL aktif bersamaan. Harap sisakan satu engine database."
+    elif [[ "$has_mariadb" -eq 1 ]]; then
+        DB_ENGINE="mariadb"
+        DB_PORT="3306"
+        if command -v mariadb >/dev/null 2>&1; then
+            DATABASE_CLIENT="mariadb"
+        elif command -v mysql >/dev/null 2>&1; then
+            DATABASE_CLIENT="mysql"
+        else
+            die "Service MariaDB/MySQL aktif, tetapi client mariadb/mysql tidak ditemukan."
+        fi
+    elif [[ "$has_postgres" -eq 1 ]]; then
+        DB_ENGINE="postgresql"
+        DB_PORT="5432"
+        command -v psql >/dev/null 2>&1 || die "Service PostgreSQL aktif, tetapi client psql tidak ditemukan."
+        DATABASE_CLIENT="psql"
+    else
+        die "Tidak ada service database aktif (mariadb/mysql/postgresql)."
+    fi
+
+    log "Database engine terdeteksi: ${DB_ENGINE} (client: ${DATABASE_CLIENT}, port: ${DB_PORT})"
+}
+
+
+# ==============================================================================
 # ARGUMENTS
 # ==============================================================================
 
@@ -125,20 +169,42 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || $# -eq 0 ]]; then
 fi
 
 
+# ==============================================================================
+# DJANGO GENERATOR
+# ==============================================================================
+
 create_django_app() {
     local root="/var/apps/$APP_NAME"
     local deploy="/opt/docker-apps/$APP_NAME"
     local vhost="$NGINX_AVAILABLE/$APP_NAME.conf"
     local link="$NGINX_ENABLED/$APP_NAME.conf"
     local registry_file="$MONITORING_APPLICATIONS_DIR/$APP_NAME.json"
+    local network_name="${APP_NAME}-network"
+    local db_creds_file="$deploy/db-credentials.env"
+    local env_template=""
     local registry_tmp target postgres_mount=""
+    local network_subnet network_gateway network_cidr network_base oct1 oct2 oct3 oct4 db_host_pattern
+    local db_password db_password_sql db_url db_exists db_user_exists
 
     [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "Nama aplikasi Django tidak valid."
     [[ -z "$PHP_VERSION" && "$SEEN_ENABLE_FEATURE" == 0 && "$ENABLE_REDIS" == false ]] || die "Opsi PHP/Redis tidak berlaku untuk Django."
-    [[ "$DJANGO_SOURCE" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_SOURCE/manage.py" && -f "$DJANGO_SOURCE/requirements.txt" ]] || die "--source harus berisi manage.py dan requirements.txt."
-    [[ "$DJANGO_WSGI" =~ ^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+:[a-zA-Z_][a-zA-Z0-9_]*$ ]] || die "Gunakan --wsgi config.wsgi:application."
-    [[ "$DJANGO_ENV" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_ENV" ]] || die "--env-file harus berupa file dengan path absolut."
+    [[ "$DJANGO_SOURCE" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_SOURCE/manage.py" && -f "$DJANGO_SOURCE/requirements.txt" ]] \
+        || die "--source harus berisi manage.py dan requirements.txt."
+    [[ "$DJANGO_WSGI" =~ ^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+:[a-zA-Z_][a-zA-Z0-9_]*$ ]] \
+        || die "Gunakan --wsgi config.wsgi:application."
+
+    if [[ -n "$DJANGO_ENV" ]]; then
+        [[ "$DJANGO_ENV" =~ ^/[a-zA-Z0-9._/-]+$ && -f "$DJANGO_ENV" ]] \
+            || die "--env-file harus berupa file dengan path absolut."
+        env_template="$DJANGO_ENV"
+    else
+        [[ -f "$DJANGO_SOURCE/.env.example" ]] \
+            || die "File template tidak ditemukan: $DJANGO_SOURCE/.env.example (atau berikan --env-file)."
+        env_template="$DJANGO_SOURCE/.env.example"
+    fi
+
     command -v docker >/dev/null && docker compose version >/dev/null || die "Docker Compose tidak tersedia."
+    command -v python3 >/dev/null 2>&1 || die "python3 tidak ditemukan."
     docker image inspect local/django:3.14 >/dev/null || die "Jalankan scripts/build-image.sh django."
     [[ -f "$NGINX_WAF_ALLOW_CONFIG" && -f "$NGINX_REALIP_CONFIG" ]] || die "Konfigurasi WAF dan Real IP wajib tersedia."
     nginx -t || die "Konfigurasi awal Nginx tidak valid."
@@ -147,16 +213,134 @@ create_django_app() {
         [[ ! -e "$target" && ! -L "$target" ]] || die "Target sudah ada: $target"
     done
 
-    if [[ -d /var/run/postgresql ]]; then
-        postgres_mount="      - /var/run/postgresql:/var/run/postgresql:ro"
+    # Auto-detect active DB engine on VM (MariaDB/MySQL or PostgreSQL)
+    detect_db_engine
+
+    # Preflight DB conflict check
+    if [[ "$DB_ENGINE" == "mariadb" ]]; then
+        if ! env -u MYSQL_PWD "$DATABASE_CLIENT" -u root -e "SELECT 1;" >/dev/null 2>&1; then
+            die "User root MySQL/MariaDB tidak dapat login tanpa password."
+        fi
+        db_exists="$("${DATABASE_CLIENT}" -Nse "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='${APP_NAME}';")"
+        db_user_exists="$("${DATABASE_CLIENT}" -Nse "SELECT COUNT(*) FROM mysql.user WHERE User='${APP_NAME}';")"
+        [[ "$db_exists" == "0" && "$db_user_exists" == "0" ]] \
+            || die "Database atau user '${APP_NAME}' sudah ada di MariaDB/MySQL."
+    else
+        db_exists="$(su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${APP_NAME}'\"" || true)"
+        db_user_exists="$(su - postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='${APP_NAME}'\"" || true)"
+        [[ -z "$db_exists" && -z "$db_user_exists" ]] \
+            || die "Database atau role '${APP_NAME}' sudah ada di PostgreSQL."
+        if [[ -d /var/run/postgresql ]]; then
+            postgres_mount="      - /var/run/postgresql:/var/run/postgresql:ro"
+        fi
+    fi
+
+    # Create Docker network to determine host gateway IP for database access
+    log "Membuat Docker network ${network_name}..."
+    docker network inspect "$network_name" >/dev/null 2>&1 && die "Docker network sudah ada: $network_name"
+    docker network create --driver bridge "$network_name" >/dev/null || die "Gagal membuat Docker network: $network_name"
+
+    network_subnet="$(docker network inspect "$network_name" --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}')"
+    network_gateway="$(docker network inspect "$network_name" --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}')"
+    [[ -n "$network_subnet" && -n "$network_gateway" ]] || die "Subnet/Gateway Docker network tidak dapat ditentukan."
+
+    network_cidr="${network_subnet#*/}"
+    network_base="${network_subnet%/*}"
+    IFS='.' read -r oct1 oct2 oct3 oct4 <<< "$network_base"
+    case "$network_cidr" in
+        8)  db_host_pattern="${oct1}.%" ;;
+        16) db_host_pattern="${oct1}.${oct2}.%" ;;
+        24) db_host_pattern="${oct1}.${oct2}.${oct3}.%" ;;
+        *)  die "Subnet Docker tidak didukung: ${network_subnet}" ;;
+    esac
+
+    # Generate DB password & create DB/User
+    if command -v openssl >/dev/null 2>&1; then
+        db_password="$(openssl rand -hex 24)"
+    else
+        db_password="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+    fi
+    db_password_sql="$(printf '%s' "$db_password" | sed "s/'/''/g")"
+
+    if [[ "$DB_ENGINE" == "mariadb" ]]; then
+        "${DATABASE_CLIENT}" <<SQL
+CREATE DATABASE \`${APP_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER '${APP_NAME}'@'${db_host_pattern}' IDENTIFIED BY '${db_password_sql}';
+GRANT ALL PRIVILEGES ON \`${APP_NAME}\`.* TO '${APP_NAME}'@'${db_host_pattern}';
+FLUSH PRIVILEGES;
+SQL
+        db_url="mysql://${APP_NAME}:${db_password}@${network_gateway}:${DB_PORT}/${APP_NAME}"
+        log "Database MariaDB '${APP_NAME}' dan user '${APP_NAME}'@'${db_host_pattern}' berhasil dibuat."
+    else
+        su - postgres -c "psql -v ON_ERROR_STOP=1" <<SQL
+CREATE USER "${APP_NAME}" WITH PASSWORD '${db_password_sql}';
+CREATE DATABASE "${APP_NAME}" OWNER "${APP_NAME}";
+SQL
+        db_url="postgresql://${APP_NAME}:${db_password}@${network_gateway}:${DB_PORT}/${APP_NAME}"
+        log "Database PostgreSQL '${APP_NAME}' dan user '${APP_NAME}' berhasil dibuat."
     fi
 
     install -d -m 0755 "$root" "$deploy"
     install -d -m 0750 "$deploy/build"
     install -d -o 10001 -g www-data -m 2750 "$root/run"
     install -d -o 10001 -g www-data -m 2750 "$root/static" "$root/media"
-    install -o root -g root -m 0600 "$DJANGO_ENV" "$deploy/app.env"
     install -o root -g root -m 0644 "$DJANGO_SOURCE/requirements.txt" "$deploy/build/requirements.txt"
+
+    # Build app.env from .env.example (or --env-file) with generated DB credentials
+    python3 - "$env_template" "$deploy/app.env" \
+        "$DB_ENGINE" "$network_gateway" "$DB_PORT" "$APP_NAME" "$APP_NAME" "$db_password" "$db_url" <<'PY'
+import sys
+from pathlib import Path
+
+src, dst, db_engine, db_host, db_port, db_name, db_user, db_pass, db_url = sys.argv[1:]
+conn_name = "mysql" if db_engine == "mariadb" else "postgresql"
+mapping = {
+    "DB_CONNECTION": conn_name,
+    "DB_ENGINE": conn_name,
+    "DB_HOST": db_host,
+    "DB_PORT": db_port,
+    "DB_NAME": db_name,
+    "DB_DATABASE": db_name,
+    "DB_USER": db_user,
+    "DB_USERNAME": db_user,
+    "DB_PASSWORD": db_pass,
+    "DATABASE_URL": db_url,
+}
+
+out = []
+seen = set()
+for line in Path(src).read_text(encoding="utf-8").splitlines():
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and "=" in line:
+        key = line.split("=", 1)[0].strip()
+        if key in mapping:
+            out.append(f"{key}={mapping[key]}")
+            seen.add(key)
+            continue
+    out.append(line)
+
+for key in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"):
+    if key not in seen:
+        out.append(f"{key}={mapping[key]}")
+
+Path(dst).write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+    chown root:root "$deploy/app.env"
+    chmod 0600 "$deploy/app.env"
+
+    cat > "$db_creds_file" <<EOF
+# Database credentials generated by ${SCRIPT_NAME} v${SCRIPT_VERSION}
+# Application: ${APP_NAME} (django / ${DB_ENGINE})
+DB_CONNECTION=$([[ "$DB_ENGINE" == "mariadb" ]] && echo "mysql" || echo "postgresql")
+DB_HOST=${network_gateway}
+DB_PORT=${DB_PORT}
+DB_NAME=${APP_NAME}
+DB_USER=${APP_NAME}
+DB_PASSWORD=${db_password}
+DATABASE_URL=${db_url}
+EOF
+    chown root:root "$db_creds_file"
+    chmod 0600 "$db_creds_file"
 
     cat > "$deploy/build/Dockerfile" <<'EOF'
 FROM local/django:3.14
@@ -209,6 +393,8 @@ $postgres_mount
         soft: 65535
         hard: 65535
     stop_grace_period: 30s
+    networks:
+      - $network_name
     command:
       - python
       - -m
@@ -219,6 +405,11 @@ $postgres_mount
       - --access-logfile=-
       - --error-logfile=-
       - "$DJANGO_WSGI"
+
+networks:
+  $network_name:
+    external: true
+    name: $network_name
 EOF
 
     cat > "$vhost" <<EOF
@@ -291,6 +482,7 @@ EOF
   "container": "${APP_NAME}-django",
   "python_version": "3.14",
   "framework": "django",
+  "db_engine": "${DB_ENGINE}",
   "source": "${DJANGO_SOURCE}",
   "writable": "${root}/media",
   "compose": "${deploy}/docker-compose.yml",
@@ -308,9 +500,40 @@ EOF
     chmod 0640 "$registry_tmp"
     mv -f "$registry_tmp" "$registry_file"
 
-    log "Django diprovisikan di $deploy (Registry: $registry_file)."
-    log "Jalankan migrasi dan collectstatic sebelum memulai container, lalu reload Nginx."
+    cat <<SUMMARY
+
+Application Django berhasil dibuat. (${SCRIPT_NAME} v${SCRIPT_VERSION})
+
+============================================================
+Ringkasan
+============================================================
+Application  : ${APP_NAME} (django / Python 3.14)
+Domain       : ${DOMAIN_NAME} (WAF-only: ${NGINX_WAF_ALLOW_CONFIG})
+Source (RO)  : ${DJANGO_SOURCE}
+Env Template : ${env_template}
+App Env      : ${deploy}/app.env
+DB Engine    : ${DB_ENGINE} (${network_gateway}:${DB_PORT})
+DB Name/User : ${APP_NAME}
+DB Creds     : ${db_creds_file}
+Compose      : ${deploy}/docker-compose.yml
+Nginx Config : ${vhost}
+Registry     : ${registry_file}
+============================================================
+
+Langkah berikutnya:
+  1. Periksa app.env      : cat ${deploy}/app.env
+  2. Jalankan migrasi & collectstatic di dalam container
+  3. Jalankan container   : cd ${deploy} && docker compose up -d
+  4. Reload Nginx         : systemctl reload nginx
+  5. Test via Brebes-WAF  : curl -I http://${DOMAIN_NAME}
+
+SUMMARY
 }
+
+
+# ==============================================================================
+# PARSE ARGUMENTS
+# ==============================================================================
 
 DJANGO_SOURCE=""
 DJANGO_WSGI=""
@@ -402,6 +625,7 @@ done
     || die "Nilai --max-body tidak valid: ${CLIENT_MAX_BODY_SIZE}. Gunakan ukuran positif seperti 512k, 8m, 16m, atau 1g."
 
 
+# ==============================================================================
 # VALIDATE APPLICATION NAME & DOMAIN
 # ==============================================================================
 
@@ -419,10 +643,14 @@ DOMAIN_NAME="$(printf '%s' "$DOMAIN_NAME" | tr '[:upper:]' '[:lower:]')"
 
 
 # ==============================================================================
+# DISPATCH DJANGO
+# ==============================================================================
+
 if [[ "$FRAMEWORK" == "django" ]]; then
     create_django_app
     exit 0
 fi
+
 [[ -z "$DJANGO_SOURCE" && -z "$DJANGO_WSGI" && -z "$DJANGO_ENV" ]] || die "Opsi Django tidak berlaku untuk PHP."
 [[ -n "$PHP_VERSION" ]] || die "Opsi --php wajib diisi."
 
@@ -513,21 +741,15 @@ log "Nginx client_max_body_size  : ${CLIENT_MAX_BODY_SIZE}"
 
 
 # ==============================================================================
-# DATABASE CLIENT DETECTION & ROOT CHECK
+# DATABASE CLIENT DETECTION & ROOT CHECK (PHP-FPM)
 # ==============================================================================
 
-DATABASE_CLIENT=""
-if command -v mariadb >/dev/null 2>&1; then
-    DATABASE_CLIENT="mariadb"
-elif command -v mysql >/dev/null 2>&1; then
-    DATABASE_CLIENT="mysql"
-else
-    die "Database client tidak ditemukan. Install mariadb-client atau mysql-client."
+detect_db_engine
+if [[ "$DB_ENGINE" != "mariadb" ]]; then
+    die "Aplikasi PHP-FPM saat ini memerlukan MariaDB/MySQL aktif di VM (terdeteksi: ${DB_ENGINE})."
 fi
 
-log "Database client : ${DATABASE_CLIENT}"
 log "Memeriksa root MySQL/MariaDB tanpa password..."
-
 if ! env -u MYSQL_PWD "$DATABASE_CLIENT" -u root -e "SELECT 1;" >/dev/null 2>&1; then
     die "User root MySQL/MariaDB tidak dapat login tanpa password. Pastikan root menggunakan akses socket/akun tanpa password."
 fi
