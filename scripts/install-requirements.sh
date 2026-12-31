@@ -382,11 +382,12 @@ docker info >/dev/null 2>&1 || { error "Docker daemon tidak dapat diakses."; exi
 success "Docker & Compose siap."
 
 # ------------------------------------------------------------
-# Database Server (Preserve MySQL or Install/Configure MariaDB)
+# Database Server (PostgreSQL or Preserve MySQL / MariaDB)
 # ------------------------------------------------------------
 section "CHECK DATABASE SERVER"
 DB_SERVER=""
 MARIADB_BIND_ADDRESS=""
+POSTGRESQL_LISTEN_ADDRESS=""
 REMOTE_ROOT_ACCOUNTS=""
 
 if [[ "${DATABASE_ENGINE}" == "postgresql" ]]; then
@@ -410,6 +411,42 @@ if [[ "${DATABASE_ENGINE}" == "postgresql" ]]; then
     fi
     DB_SERVER="PostgreSQL"
     success "PostgreSQL ${DATABASE_VERSION} menerima koneksi melalui Unix socket."
+
+    section "POSTGRESQL NETWORK CONFIGURATION"
+    POSTGRESQL_CONFIG="$(runuser -u postgres -- psql -X -w -h /var/run/postgresql \
+        -p "${POSTGRESQL_PORT}" -d postgres -Atqc 'SHOW config_file')"
+    [[ -f "${POSTGRESQL_CONFIG}" ]] || { error "File konfigurasi PostgreSQL tidak ditemukan: ${POSTGRESQL_CONFIG:-unknown}"; exit 1; }
+
+    POSTGRESQL_BACKUP="${POSTGRESQL_CONFIG}.bak-${TIMESTAMP}"
+    cp -a "${POSTGRESQL_CONFIG}" "${POSTGRESQL_BACKUP}"
+    success "Backup konfigurasi PostgreSQL dibuat: ${POSTGRESQL_BACKUP}"
+
+    if grep -Eq '^[[:space:]]*#?[[:space:]]*listen_addresses[[:space:]]*=' "${POSTGRESQL_CONFIG}"; then
+        sed -i -E "s/^[[:space:]]*#?[[:space:]]*listen_addresses[[:space:]]*=.*/listen_addresses = '0.0.0.0'/" "${POSTGRESQL_CONFIG}"
+    else
+        printf "\n# docker-php PostgreSQL network configuration\nlisten_addresses = '0.0.0.0'\n" >> "${POSTGRESQL_CONFIG}"
+    fi
+
+    info "Restarting PostgreSQL..."
+    systemctl restart postgresql
+
+    POSTGRESQL_LISTEN_ADDRESS="$(runuser -u postgres -- psql -X -w -h /var/run/postgresql \
+        -p "${POSTGRESQL_PORT}" -d postgres -Atqc 'SHOW listen_addresses')"
+    [[ "${POSTGRESQL_LISTEN_ADDRESS}" == "0.0.0.0" ]] \
+        || { error "PostgreSQL listen_addresses bukan 0.0.0.0 (Current: ${POSTGRESQL_LISTEN_ADDRESS:-unknown})"; exit 1; }
+    success "PostgreSQL menerima koneksi pada 0.0.0.0:${POSTGRESQL_PORT}."
+
+    info "Memeriksa database listener TCP/${POSTGRESQL_PORT}..."
+    if command -v ss >/dev/null 2>&1; then
+        if ss -lntp | grep -q ":${POSTGRESQL_PORT}"; then
+            ss -lntp | grep ":${POSTGRESQL_PORT}"
+            success "PostgreSQL listener TCP/${POSTGRESQL_PORT} ditemukan."
+        else
+            warning "Listener TCP/${POSTGRESQL_PORT} belum ditemukan."
+        fi
+    fi
+
+    warning "Pastikan akses jaringan/user dibatasi melalui pg_hba.conf (mis. subnet Docker) dan firewall (UFW)."
 else
     if systemctl is-active --quiet mysql 2>/dev/null || systemctl is-active --quiet mysqld 2>/dev/null; then
         DB_SERVER="MySQL"
@@ -663,6 +700,8 @@ printf "%-20s : " "Database"
 if [[ "${DB_SERVER}" == "PostgreSQL" ]]; then
     echo -e "${GREEN}PostgreSQL OK${NC}"
     printf "%-20s : %s\n" "PostgreSQL Port" "${POSTGRESQL_PORT}"
+    printf "%-20s : " "PostgreSQL Listen"
+    [[ "${POSTGRESQL_LISTEN_ADDRESS:-}" == "0.0.0.0" ]] && echo -e "${GREEN}0.0.0.0${NC}" || echo -e "${RED}${POSTGRESQL_LISTEN_ADDRESS:-UNKNOWN}${NC}"
 elif [[ "${DB_SERVER}" == "MySQL" ]]; then
     (systemctl is-active --quiet mysql 2>/dev/null || systemctl is-active --quiet mysqld 2>/dev/null || (command -v mysqladmin >/dev/null 2>&1 && mysqladmin ping >/dev/null 2>&1)) \
         && echo -e "${GREEN}MySQL OK${NC}" || echo -e "${RED}MySQL FAILED${NC}"
