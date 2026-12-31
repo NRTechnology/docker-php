@@ -280,13 +280,14 @@ SQL
         log "Database PostgreSQL '${APP_NAME}' dan user '${APP_NAME}' berhasil dibuat."
     fi
 
+    # Create host directories (including writable upload/media and logs)
     install -d -m 0755 "$root" "$deploy"
     install -d -m 0750 "$deploy/build"
     install -d -o 10001 -g www-data -m 2750 "$root/run"
-    install -d -o 10001 -g www-data -m 2750 "$root/static" "$root/media"
+    install -d -o 10001 -g www-data -m 2750 "$root/static" "$root/media" "$root/logs"
     install -o root -g root -m 0644 "$DJANGO_SOURCE/requirements.txt" "$deploy/build/requirements.txt"
 
-    # Build app.env from .env.example (or --env-file) with generated DB credentials
+    # Build app.env from .env.example (or --env-file) with generated DB credentials & writable paths
     python3 - "$env_template" "$deploy/app.env" \
         "$DB_ENGINE" "$network_gateway" "$DB_PORT" "$APP_NAME" "$APP_NAME" "$db_password" "$db_url" <<'PY'
 import sys
@@ -305,6 +306,9 @@ mapping = {
     "DB_USERNAME": db_user,
     "DB_PASSWORD": db_pass,
     "DATABASE_URL": db_url,
+    "DJANGO_MEDIA_ROOT": "/srv/media",
+    "DJANGO_STATIC_ROOT": "/srv/static",
+    "DJANGO_LOG_DIR": "/var/log/app",
 }
 
 out = []
@@ -319,7 +323,8 @@ for line in Path(src).read_text(encoding="utf-8").splitlines():
             continue
     out.append(line)
 
-for key in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"):
+for key in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD",
+            "DJANGO_MEDIA_ROOT", "DJANGO_STATIC_ROOT", "DJANGO_LOG_DIR"):
     if key not in seen:
         out.append(f"{key}={mapping[key]}")
 
@@ -384,6 +389,7 @@ services:
       - "$root/run:/run/django"
       - "$root/static:/srv/static"
       - "$root/media:/srv/media"
+      - "$root/logs:/var/log/app:rw"
 $postgres_mount
     cpus: "2.0"
     mem_limit: 1g
@@ -484,7 +490,7 @@ EOF
   "framework": "django",
   "db_engine": "${DB_ENGINE}",
   "source": "${DJANGO_SOURCE}",
-  "writable": "${root}/media",
+  "writable": ["${root}/media", "${root}/logs"],
   "compose": "${deploy}/docker-compose.yml",
   "nginx_config": "${vhost}",
   "monitoring": {
@@ -510,6 +516,9 @@ Ringkasan
 Application  : ${APP_NAME} (django / Python 3.14)
 Domain       : ${DOMAIN_NAME} (WAF-only: ${NGINX_WAF_ALLOW_CONFIG})
 Source (RO)  : ${DJANGO_SOURCE}
+Media/Upload : ${root}/media (container: /srv/media)
+Static       : ${root}/static (container: /srv/static)
+Logs         : ${root}/logs (container: /var/log/app)
 Env Template : ${env_template}
 App Env      : ${deploy}/app.env
 DB Engine    : ${DB_ENGINE} (${network_gateway}:${DB_PORT})
