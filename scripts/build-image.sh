@@ -4,7 +4,7 @@ set -Eeuo pipefail
 
 # ==============================================================================
 # build-image.sh
-# Standard PHP-FPM Docker Image Builder
+# PHP-FPM and Django Docker Image Builder
 # ==============================================================================
 
 # Supported PHP versions:
@@ -21,6 +21,7 @@ set -Eeuo pipefail
 #   ./build-image.sh 8.2 8.3
 #   ./build-image.sh 8.2 --no-cache
 #   ./build-image.sh all --no-cache
+#   ./build-image.sh django [--no-cache]
 #
 # ==============================================================================
 
@@ -98,6 +99,7 @@ Usage:
   $0 all
   $0 <php-version>
   $0 <php-version> [php-version ...]
+  $0 django [--no-cache]
   $0 [all|php-version] --no-cache
 
 Supported PHP versions:
@@ -112,7 +114,7 @@ Examples:
   Build melalui menu:
     $0
 
-  Build semua image:
+  Build semua versi PHP:
     $0 all
 
   Build PHP 8.2:
@@ -130,7 +132,7 @@ Examples:
   Build PHP 8.3 tanpa cache:
     $0 8.3 --no-cache
 
-  Build semua image tanpa cache:
+  Build semua versi PHP tanpa cache:
     $0 all --no-cache
 
 EOF
@@ -138,23 +140,15 @@ EOF
 
 
 # ==============================================================================
-# CHECK PHP VERSION
+# IMAGE NAME
 # ==============================================================================
 
-is_supported_version() {
-
-    local version="$1"
-
-    case "$version" in
-        7.4|8.2|8.3|8.4|8.5)
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
+image_name_for() {
+    case "$1" in
+        django) printf '%s\n' 'local/django:3.14' ;;
+        *) printf 'local/php:%s\n' "$1" ;;
     esac
 }
-
 
 # ==============================================================================
 # CHECK REQUIREMENTS
@@ -182,8 +176,6 @@ check_requirements() {
         warning "Docker Buildx tidak tersedia; menggunakan docker build standar."
     fi
 
-    success "Docker Buildx tersedia."
-
     info "Repository root:"
     echo "  ${ROOT_DIR}"
 }
@@ -208,7 +200,7 @@ check_dockerfile() {
         die "Dockerfile tidak ditemukan: ${dockerfile}"
     fi
 
-    if [[ ! -f "${image_dir}/php.ini" ]]; then
+    if [[ "$version" != "django" && ! -f "${image_dir}/php.ini" ]]; then
         warning "php.ini tidak ditemukan: ${image_dir}/php.ini"
     fi
 }
@@ -222,12 +214,13 @@ build_image() {
 
     local version="$1"
 
-    local image_name="local/php:${version}"
+    local image_name
+    image_name="$(image_name_for "$version")"
     local image_dir="${ROOT_DIR}/images/${version}"
 
     check_dockerfile "$version"
 
-    section "BUILD PHP ${version}"
+    section "BUILD ${image_name}"
 
     info "Image      : ${image_name}"
     info "Build path : ${image_dir}"
@@ -248,7 +241,7 @@ build_image() {
 
     echo
 
-    BUILD_ARGS=(
+    local -a BUILD_ARGS=(
         build
         -t "$image_name"
     )
@@ -275,7 +268,8 @@ build_image() {
 verify_image() {
 
     local version="$1"
-    local image_name="local/php:${version}"
+    local image_name
+    image_name="$(image_name_for "$version")"
 
     section "VERIFY ${image_name}"
 
@@ -294,15 +288,31 @@ verify_image() {
         --format '  ID          : {{.Id}}
   Created     : {{.Created}}
   Architecture: {{.Architecture}}
-  OS          : {{.Os}}'
+  OS          : {{.Os}}' || return 1
 
     echo
+
+    if [[ "$version" == "django" ]]; then
+        info "Python 3.14 dan library PostgreSQL:"
+        docker run --rm "$image_name" python -c '
+import ctypes
+import os
+import sys
+
+assert sys.version_info[:2] == (3, 14), sys.version
+assert os.getuid() == 10001, "Unexpected runtime UID"
+ctypes.CDLL("libpq.so.5")
+print(sys.version)
+' || return 1
+        success "Image ${image_name} berhasil diverifikasi."
+        return 0
+    fi
 
     info "PHP version:"
 
     docker run --rm \
         "$image_name" \
-        php -v | head -n 1
+        php -v || return 1
 
     echo
 
@@ -310,7 +320,7 @@ verify_image() {
 
     docker run --rm \
         "$image_name" \
-        php-fpm -t
+        php-fpm -t || return 1
 
     success "Image ${image_name} berhasil diverifikasi."
 }
@@ -322,9 +332,11 @@ verify_image() {
 
 show_images() {
 
-    section "LOCAL PHP IMAGES"
+    section "LOCAL PHP AND DJANGO IMAGES"
 
-    docker images local/php \
+    docker images \
+        --filter 'reference=local/php:*' \
+        --filter 'reference=local/django:*' \
         --format 'table {{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.CreatedSince}}\t{{.Size}}'
 }
 
@@ -337,7 +349,7 @@ interactive_menu() {
 
     while true; do
 
-        section "PHP-FPM IMAGE BUILDER"
+        section "PHP-FPM AND DJANGO IMAGE BUILDER"
 
         echo "Repository:"
         echo "  ${ROOT_DIR}"
@@ -350,12 +362,13 @@ interactive_menu() {
         echo "  3) PHP 8.3"
         echo "  4) PHP 8.4"
         echo "  5) PHP 8.5"
-        echo "  6) Semua versi"
+        echo "  6) Semua versi PHP"
         echo "  7) Tampilkan image yang tersedia"
+        echo "  8) Django (Python 3.14)"
         echo "  0) Keluar"
 
         echo
-        read -r -p "Pilihan [0-7]: " choice
+        read -r -p "Pilihan [0-8]: " choice
 
         case "$choice" in
 
@@ -393,6 +406,11 @@ interactive_menu() {
                 show_images
                 echo
                 read -r -p "Tekan ENTER untuk kembali ke menu..."
+                ;;
+
+            8)
+                SELECTED_VERSIONS=("django")
+                break
                 ;;
 
             0)
@@ -440,7 +458,7 @@ else
                 SELECTED_VERSIONS=("${VERSIONS[@]}")
                 ;;
 
-            7.4|8.2|8.3|8.4|8.5)
+            7.4|8.2|8.3|8.4|8.5|django)
                 SELECTED_VERSIONS+=("$arg")
                 ;;
 
@@ -469,7 +487,7 @@ if [[ ${#SELECTED_VERSIONS[@]} -gt 0 ]]; then
 
 else
 
-    die "Tidak ada PHP version yang dipilih."
+    die "Tidak ada image yang dipilih."
 
 fi
 
@@ -493,11 +511,11 @@ done
 
 section "BUILD PLAN"
 
-echo "Selected PHP versions:"
+echo "Image yang dipilih:"
 echo
 
 for version in "${SELECTED_VERSIONS[@]}"; do
-    echo "  - PHP ${version}"
+    echo "  - $(image_name_for "$version")"
 done
 
 echo
@@ -557,7 +575,7 @@ if [[ ${#SUCCESS_VERSIONS[@]} -gt 0 ]]; then
     success "Build berhasil:"
 
     for version in "${SUCCESS_VERSIONS[@]}"; do
-        echo "  - local/php:${version}"
+        echo "  - $(image_name_for "$version")"
     done
 
 fi
@@ -569,7 +587,7 @@ if [[ ${#FAILED_VERSIONS[@]} -gt 0 ]]; then
     error "Build gagal:"
 
     for version in "${FAILED_VERSIONS[@]}"; do
-        echo "  - local/php:${version}"
+        echo "  - $(image_name_for "$version")"
     done
 
 fi
