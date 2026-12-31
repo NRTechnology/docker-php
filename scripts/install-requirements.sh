@@ -10,7 +10,7 @@ set -Eeuo pipefail
 #   - Logrotate & Filesystem ACL
 #   - Nginx + 00-default-drop.conf (Anti Direct-IP Bypass)
 #   - Docker Engine & Docker Compose Plugin
-#   - MariaDB Server (or preserve existing MySQL)
+#   - Database choice: MariaDB or PostgreSQL
 #   - ClamAV (installed / disabled by default)
 #   - Linux Malware Detect (LMD) + YARA integration
 #   - Versioning baseline (/opt/docker-php/.version)
@@ -24,7 +24,7 @@ SCRIPT_NAME="$(basename "$0")"
 APP_ROOT="/opt/docker-php"
 APP_BACKUP="${APP_ROOT}/backup"
 VERSION_FILE="${APP_ROOT}/.version"
-TARGET_VERSION="1.1.3"
+TARGET_VERSION="1.1.4"
 REALIP_SCRIPT="${APP_ROOT}/scripts/manage-nginx-realip.sh"
 MONITORING_APPS_DIR="/var/lib/docker-php/monitoring/applications"
 
@@ -112,6 +112,35 @@ apply_clamav_apps_acl() {
 }
 
 # ------------------------------------------------------------
+# Database selection
+# ------------------------------------------------------------
+usage() {
+    printf 'Usage: sudo %s [--database mariadb|postgresql]\n' "${SCRIPT_NAME}"
+    printf 'mariadb installs MariaDB or reuses an existing MySQL server.\n'
+    printf 'Without an option, interactive runs prompt and non-interactive runs use mariadb.\n'
+}
+
+DATABASE_ENGINE=""
+case "$#" in
+    0) ;;
+    1)
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        ;;
+    2)
+        [[ "$1" == "--database" ]] || { usage >&2; exit 2; }
+        case "$2" in
+            mariadb|postgresql) DATABASE_ENGINE="$2" ;;
+            mysql) DATABASE_ENGINE="mariadb" ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+# ------------------------------------------------------------
 # Root & OS Detection
 # ------------------------------------------------------------
 if [[ "${EUID}" -ne 0 ]]; then
@@ -150,6 +179,25 @@ case "${ARCH}" in
     amd64|arm64|armhf|ppc64el|s390x) success "Architecture didukung: ${ARCH}" ;;
     *) warning "Architecture ${ARCH} belum diverifikasi untuk script ini." ;;
 esac
+
+if [[ -z "${DATABASE_ENGINE}" ]]; then
+    if [[ -t 0 ]]; then
+        echo "1) MariaDB"
+        echo "2) PostgreSQL"
+        if ! read -r -p "Pilih database [1]: " database_choice; then
+            error "Pilihan database belum diterima."
+            exit 2
+        fi
+        case "${database_choice}" in
+            ""|1|mysql|mariadb) DATABASE_ENGINE="mariadb" ;;
+            2|postgresql) DATABASE_ENGINE="postgresql" ;;
+            *) error "Pilihan database tidak valid."; exit 2 ;;
+        esac
+    else
+        DATABASE_ENGINE="mariadb"
+    fi
+fi
+info "Database Engine   : ${DATABASE_ENGINE}"
 
 # ------------------------------------------------------------
 # Versioning Baseline (Adaptasi Brebes-WAF)
@@ -341,101 +389,124 @@ DB_SERVER=""
 MARIADB_BIND_ADDRESS=""
 REMOTE_ROOT_ACCOUNTS=""
 
-if systemctl is-active --quiet mysql 2>/dev/null || systemctl is-active --quiet mysqld 2>/dev/null; then
-    DB_SERVER="MySQL"
-    success "MySQL service sudah running. MariaDB tidak akan diinstall atau dikonfigurasi."
-elif systemctl is-active --quiet mariadb 2>/dev/null; then
-    DB_SERVER="MariaDB"
-    success "MariaDB service sedang running."
-elif command -v ss >/dev/null 2>&1 && ss -lntp 2>/dev/null | grep -q ':3306'; then
-    DB_PROCESS="$(ss -lntp 2>/dev/null | awk '/:3306/ {print}' | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1)"
-    case "${DB_PROCESS}" in
-        mysqld|mysqld_safe|mysql)
-            DB_SERVER="MySQL"
-            success "MySQL-compatible server terdeteksi pada TCP/3306 (${DB_PROCESS:-unknown})."
-            ;;
-        mariadbd|mariadbd-safe)
-            DB_SERVER="MariaDB"
-            success "MariaDB terdeteksi pada TCP/3306 (${DB_PROCESS:-unknown})."
-            ;;
-    esac
-fi
+if [[ "${DATABASE_ENGINE}" == "postgresql" ]]; then
+    if ! command -v pg_lsclusters >/dev/null 2>&1 || ! command -v psql >/dev/null 2>&1; then
+        apt-get install -y postgresql postgresql-client
+    elif [[ -z "$(pg_lsclusters --no-header)" ]]; then
+        apt-get install -y postgresql postgresql-client
+    fi
 
-if [[ -z "${DB_SERVER}" ]]; then
-    warning "MySQL/MariaDB aktif tidak ditemukan. Menginstall MariaDB..."
-    apt-get install -y mariadb-server mariadb-client
-    success "MariaDB berhasil diinstall."
-    DB_SERVER="MariaDB"
-fi
+    ensure_service postgresql
+    POSTGRESQL_PORT="$(pg_lsclusters --no-header | awk '$4 ~ /^online(,|$)/ && !found { print $3; found = 1 }')"
+    if [[ -z "${POSTGRESQL_PORT}" ]]; then
+        error "Tidak ada cluster PostgreSQL yang online. Periksa pg_lsclusters."
+        exit 1
+    fi
 
-if [[ "${DB_SERVER}" == "MySQL" ]]; then
-    info "Existing MySQL server dipertahankan apa adanya."
+    if ! DATABASE_VERSION="$(runuser -u postgres -- psql -X -w -h /var/run/postgresql \
+        -p "${POSTGRESQL_PORT}" -d postgres -Atqc 'SHOW server_version')"; then
+        error "Koneksi PostgreSQL melalui Unix socket gagal pada port ${POSTGRESQL_PORT}."
+        exit 1
+    fi
+    DB_SERVER="PostgreSQL"
+    success "PostgreSQL ${DATABASE_VERSION} menerima koneksi melalui Unix socket."
 else
-    ensure_service mariadb
-    section "MARIADB NETWORK CONFIGURATION"
-    MARIADB_CONFIG="/etc/mysql/mariadb.conf.d/50-server.cnf"
-    [[ -f "${MARIADB_CONFIG}" ]] || MARIADB_CONFIG="/etc/mysql/my.cnf"
-    [[ -f "${MARIADB_CONFIG}" ]] || { error "File konfigurasi MariaDB tidak ditemukan."; exit 1; }
-
-    MARIADB_BACKUP="${MARIADB_CONFIG}.bak-${TIMESTAMP}"
-    cp -a "${MARIADB_CONFIG}" "${MARIADB_BACKUP}"
-    success "Backup konfigurasi MariaDB dibuat: ${MARIADB_BACKUP}"
-
-    if grep -Eq '^[[:space:]]*#?[[:space:]]*bind-address[[:space:]]*=' "${MARIADB_CONFIG}"; then
-        sed -i -E 's/^[[:space:]]*#?[[:space:]]*bind-address[[:space:]]*=.*/bind-address = 0.0.0.0/' "${MARIADB_CONFIG}"
-    else
-        printf '\n# docker-php MariaDB network configuration\nbind-address = 0.0.0.0\n' >> "${MARIADB_CONFIG}"
+    if systemctl is-active --quiet mysql 2>/dev/null || systemctl is-active --quiet mysqld 2>/dev/null; then
+        DB_SERVER="MySQL"
+        success "MySQL service sudah running. MariaDB tidak akan diinstall atau dikonfigurasi."
+    elif systemctl is-active --quiet mariadb 2>/dev/null; then
+        DB_SERVER="MariaDB"
+        success "MariaDB service sedang running."
+    elif command -v ss >/dev/null 2>&1 && ss -lntp 2>/dev/null | grep -q ':3306'; then
+        DB_PROCESS="$(ss -lntp 2>/dev/null | awk '/:3306/ {print}' | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1)"
+        case "${DB_PROCESS}" in
+            mysqld|mysqld_safe|mysql)
+                DB_SERVER="MySQL"
+                success "MySQL-compatible server terdeteksi pada TCP/3306 (${DB_PROCESS:-unknown})."
+                ;;
+            mariadbd|mariadbd-safe)
+                DB_SERVER="MariaDB"
+                success "MariaDB terdeteksi pada TCP/3306 (${DB_PROCESS:-unknown})."
+                ;;
+        esac
     fi
 
-    info "Validating konfigurasi MariaDB..."
-    if mariadbd --help --verbose >/dev/null 2>&1 || mysqld --help --verbose >/dev/null 2>&1; then
-        success "Konfigurasi MariaDB valid."
-    else
-        error "Konfigurasi MariaDB gagal divalidasi."
-        exit 1
+    if [[ -z "${DB_SERVER}" ]]; then
+        warning "MySQL/MariaDB aktif tidak ditemukan. Menginstall MariaDB..."
+        apt-get install -y mariadb-server mariadb-client
+        success "MariaDB berhasil diinstall."
+        DB_SERVER="MariaDB"
     fi
 
-    info "Restarting MariaDB..."
-    systemctl restart mariadb
-    MARIADB_BIND_ADDRESS="$(mariadb -N -B -e "SHOW VARIABLES LIKE 'bind_address';" 2>/dev/null | awk '{print $2}')"
-    [[ "${MARIADB_BIND_ADDRESS}" == "0.0.0.0" ]] \
-        || { error "MariaDB bind-address bukan 0.0.0.0 (Current: ${MARIADB_BIND_ADDRESS:-unknown})"; exit 1; }
-    success "MariaDB menerima koneksi pada 0.0.0.0."
-
-    section "MARIADB ROOT SECURITY"
-    ROOT_ACCOUNTS="$(mariadb -N -B -e "SELECT User, Host FROM mysql.user WHERE User='root' ORDER BY Host;" 2>/dev/null || true)"
-    echo -e "\nRoot accounts:\n${ROOT_ACCOUNTS:-Tidak ditemukan}\n"
-
-    REMOTE_ROOT_ACCOUNTS="$(mariadb -N -B -e "SELECT CONCAT(User,'@',Host) FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost','127.0.0.1','::1');" 2>/dev/null || true)"
-    if [[ -n "${REMOTE_ROOT_ACCOUNTS}" ]]; then
-        error "Ditemukan account root yang dapat digunakan dari luar localhost:"
-        echo "${REMOTE_ROOT_ACCOUNTS}"
-        error "Periksa account tersebut secara manual sebelum menghapus atau mengubahnya."
-        exit 1
-    fi
-    success "Root hanya menerima koneksi dari localhost."
-
-    echo
-    warning "PERINGATAN PASSWORD ROOT"
-    warning "Script ini TIDAK mengatur password root MariaDB."
-    warning "Password root dibiarkan sesuai kondisi instalasi/server."
-    warning "Jangan membuat root@'%' atau account root remote."
-    warning "Untuk keamanan, root sebaiknya digunakan hanya dari localhost."
-    warning "Jika root menggunakan authentication socket, pertahankan konfigurasi tersebut."
-    echo
-
-    section "MARIADB CONNECTION TEST"
-    mariadb-admin ping >/dev/null 2>&1 || { error "mariadb-admin ping gagal."; exit 1; }
-    success "MariaDB menerima koneksi."
-fi
-
-info "Memeriksa database listener TCP/3306..."
-if command -v ss >/dev/null 2>&1; then
-    if ss -lntp | grep -q ':3306'; then
-        ss -lntp | grep ':3306'
-        success "${DB_SERVER} listener TCP/3306 ditemukan."
+    if [[ "${DB_SERVER}" == "MySQL" ]]; then
+        info "Existing MySQL server dipertahankan apa adanya."
     else
-        warning "Listener TCP/3306 belum ditemukan."
+        ensure_service mariadb
+        section "MARIADB NETWORK CONFIGURATION"
+        MARIADB_CONFIG="/etc/mysql/mariadb.conf.d/50-server.cnf"
+        [[ -f "${MARIADB_CONFIG}" ]] || MARIADB_CONFIG="/etc/mysql/my.cnf"
+        [[ -f "${MARIADB_CONFIG}" ]] || { error "File konfigurasi MariaDB tidak ditemukan."; exit 1; }
+
+        MARIADB_BACKUP="${MARIADB_CONFIG}.bak-${TIMESTAMP}"
+        cp -a "${MARIADB_CONFIG}" "${MARIADB_BACKUP}"
+        success "Backup konfigurasi MariaDB dibuat: ${MARIADB_BACKUP}"
+
+        if grep -Eq '^[[:space:]]*#?[[:space:]]*bind-address[[:space:]]*=' "${MARIADB_CONFIG}"; then
+            sed -i -E 's/^[[:space:]]*#?[[:space:]]*bind-address[[:space:]]*=.*/bind-address = 0.0.0.0/' "${MARIADB_CONFIG}"
+        else
+            printf '\n# docker-php MariaDB network configuration\nbind-address = 0.0.0.0\n' >> "${MARIADB_CONFIG}"
+        fi
+
+        info "Validating konfigurasi MariaDB..."
+        if mariadbd --help --verbose >/dev/null 2>&1 || mysqld --help --verbose >/dev/null 2>&1; then
+            success "Konfigurasi MariaDB valid."
+        else
+            error "Konfigurasi MariaDB gagal divalidasi."
+            exit 1
+        fi
+
+        info "Restarting MariaDB..."
+        systemctl restart mariadb
+        MARIADB_BIND_ADDRESS="$(mariadb -N -B -e "SHOW VARIABLES LIKE 'bind_address';" 2>/dev/null | awk '{print $2}')"
+        [[ "${MARIADB_BIND_ADDRESS}" == "0.0.0.0" ]] \
+            || { error "MariaDB bind-address bukan 0.0.0.0 (Current: ${MARIADB_BIND_ADDRESS:-unknown})"; exit 1; }
+        success "MariaDB menerima koneksi pada 0.0.0.0."
+
+        section "MARIADB ROOT SECURITY"
+        ROOT_ACCOUNTS="$(mariadb -N -B -e "SELECT User, Host FROM mysql.user WHERE User='root' ORDER BY Host;" 2>/dev/null || true)"
+        echo -e "\nRoot accounts:\n${ROOT_ACCOUNTS:-Tidak ditemukan}\n"
+
+        REMOTE_ROOT_ACCOUNTS="$(mariadb -N -B -e "SELECT CONCAT(User,'@',Host) FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost','127.0.0.1','::1');" 2>/dev/null || true)"
+        if [[ -n "${REMOTE_ROOT_ACCOUNTS}" ]]; then
+            error "Ditemukan account root yang dapat digunakan dari luar localhost:"
+            echo "${REMOTE_ROOT_ACCOUNTS}"
+            error "Periksa account tersebut secara manual sebelum menghapus atau mengubahnya."
+            exit 1
+        fi
+        success "Root hanya menerima koneksi dari localhost."
+
+        echo
+        warning "PERINGATAN PASSWORD ROOT"
+        warning "Script ini TIDAK mengatur password root MariaDB."
+        warning "Password root dibiarkan sesuai kondisi instalasi/server."
+        warning "Jangan membuat root@'%' atau account root remote."
+        warning "Untuk keamanan, root sebaiknya digunakan hanya dari localhost."
+        warning "Jika root menggunakan authentication socket, pertahankan konfigurasi tersebut."
+        echo
+
+        section "MARIADB CONNECTION TEST"
+        mariadb-admin ping >/dev/null 2>&1 || { error "mariadb-admin ping gagal."; exit 1; }
+        success "MariaDB menerima koneksi."
+    fi
+
+    info "Memeriksa database listener TCP/3306..."
+    if command -v ss >/dev/null 2>&1; then
+        if ss -lntp | grep -q ':3306'; then
+            ss -lntp | grep ':3306'
+            success "${DB_SERVER} listener TCP/3306 ditemukan."
+        else
+            warning "Listener TCP/3306 belum ditemukan."
+        fi
     fi
 fi
 
@@ -589,7 +660,10 @@ printf "%-20s : " "Docker Compose"
 docker compose version >/dev/null 2>&1 && echo -e "${GREEN}OK${NC}" || echo -e "${RED}FAILED${NC}"
 
 printf "%-20s : " "Database"
-if [[ "${DB_SERVER}" == "MySQL" ]]; then
+if [[ "${DB_SERVER}" == "PostgreSQL" ]]; then
+    echo -e "${GREEN}PostgreSQL OK${NC}"
+    printf "%-20s : %s\n" "PostgreSQL Port" "${POSTGRESQL_PORT}"
+elif [[ "${DB_SERVER}" == "MySQL" ]]; then
     (systemctl is-active --quiet mysql 2>/dev/null || systemctl is-active --quiet mysqld 2>/dev/null || (command -v mysqladmin >/dev/null 2>&1 && mysqladmin ping >/dev/null 2>&1)) \
         && echo -e "${GREEN}MySQL OK${NC}" || echo -e "${RED}MySQL FAILED${NC}"
     printf "%-20s : %b\n" "MySQL Config" "${YELLOW}UNCHANGED${NC}"
@@ -622,7 +696,9 @@ echo "Operating System : ${PRETTY_NAME:-${OS_ID}}"
 echo "Nginx            : $(nginx -v 2>&1 || echo 'Tidak tersedia')"
 echo "Docker           : $(docker --version || echo 'Tidak tersedia')"
 echo "Docker Compose   : $(docker compose version || echo 'Tidak tersedia')"
-if [[ "${DB_SERVER}" == "MySQL" ]]; then
+if [[ "${DB_SERVER}" == "PostgreSQL" ]]; then
+    echo "Database Server  : PostgreSQL ${DATABASE_VERSION}"
+elif [[ "${DB_SERVER}" == "MySQL" ]]; then
     echo "Database Server  : $(mysql --version || echo 'Tidak tersedia')"
 else
     echo "Database Server  : $(mariadb --version || echo 'Tidak tersedia')"
