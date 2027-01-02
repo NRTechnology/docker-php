@@ -277,12 +277,16 @@ create_django_app() {
     local registry_tmp target postgres_mount=""
     local network_subnet network_gateway network_cidr network_base oct1 oct2 oct3 oct4 db_host_pattern
     local db_password db_password_sql db_url db_exists db_user_exists
-    local pre_cloned_inplace=0
+    local pre_cloned_inplace=0 nginx_group nginx_gid
 
     [[ "$APP_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "Nama aplikasi Django tidak valid."
     [[ -z "$PHP_VERSION" && "$SEEN_ENABLE_FEATURE" == 0 && "$ENABLE_REDIS" == false ]] || die "Opsi PHP/Redis tidak berlaku untuk Django."
     [[ "$DJANGO_WSGI" =~ ^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+:[a-zA-Z_][a-zA-Z0-9_]*$ ]] \
         || die "Gunakan --wsgi config.wsgi:application."
+
+    nginx_group="$(getent group www-data)" || die "Grup www-data tidak ditemukan pada host."
+    IFS=':' read -r _ _ nginx_gid _ <<< "$nginx_group"
+    [[ "$nginx_gid" =~ ^[0-9]+$ ]] || die "GID www-data tidak valid."
 
     # Validate mutually exclusive --source vs --repo
     if [[ -n "$DJANGO_SOURCE" && -n "$DJANGO_REPO" ]]; then
@@ -508,6 +512,7 @@ services:
   django:
     build: ./build
     container_name: "$APP_NAME-django"
+    user: "10001:$nginx_gid"
     restart: unless-stopped
     init: true
     read_only: true
