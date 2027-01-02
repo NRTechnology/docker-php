@@ -178,6 +178,87 @@ fi
 # DJANGO GENERATOR
 # ==============================================================================
 
+configure_postgres_hba() {
+    local app_name="$1" subnet="$2"
+
+    python3 - "$app_name" "$subnet" "$DB_PORT" <<'PY'
+import fcntl
+import ipaddress
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+app, subnet, port = sys.argv[1:]
+if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", app):
+    raise SystemExit("Nama aplikasi PostgreSQL tidak valid.")
+network = ipaddress.IPv4Network(subnet)
+
+
+def query(sql):
+    return subprocess.check_output(
+        ["runuser", "-u", "postgres", "--", "psql", "-XAtq",
+         "-v", "ON_ERROR_STOP=1", "-p", port, "-d", "postgres", "-c", sql],
+        text=True,
+    ).strip()
+
+
+path = Path(query("SHOW hba_file")).resolve(strict=True)
+connection_type = "hostssl" if query("SHOW ssl") == "on" else "host"
+marker = f"# docker-php:django:{app}"
+rule = f'{connection_type} "{app}" "{app}" {network} scram-sha-256 {marker}'
+errors_sql = "SELECT line_number, error FROM pg_hba_file_rules WHERE error IS NOT NULL"
+
+
+def write_hba(contents, metadata):
+    fd, staged = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchown(handle.fileno(), metadata.st_uid, metadata.st_gid)
+            os.fchmod(handle.fileno(), stat.S_IMODE(metadata.st_mode))
+            handle.write(contents)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staged, path)
+    finally:
+        Path(staged).unlink(missing_ok=True)
+
+
+lock_path = path.with_name(f".{path.name}.docker-php.lock")
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+with os.fdopen(lock_fd, "r+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    metadata = path.stat()
+    original = path.read_bytes()
+    lines = original.decode("utf-8").splitlines(keepends=True)
+    existing = query(errors_sql)
+    if existing:
+        raise SystemExit(f"pg_hba.conf sudah mengandung kesalahan:\n{existing}")
+
+    # Put the app's rule ahead of broader host/reject rules.
+    remaining = [line for line in lines if not line.rstrip().endswith(" " + marker)]
+    replacement = (rule + "\n" + "".join(remaining)).encode("utf-8")
+    if replacement != original:
+        write_hba(replacement, metadata)
+        try:
+            errors = query(errors_sql)
+            if errors:
+                raise RuntimeError(f"Validasi pg_hba.conf gagal:\n{errors}")
+            if query("SELECT pg_reload_conf()") != "t":
+                raise RuntimeError("PostgreSQL menolak permintaan reload.")
+        except BaseException:
+            write_hba(original, metadata)
+            raise
+
+print(f"Aturan {connection_type} SCRAM untuk {app} ({network}) tersedia di {path}.")
+PY
+}
+
+
 create_django_app() {
     local root="/var/apps/$APP_NAME"
     local app_dir="$root/app"
@@ -339,6 +420,7 @@ SQL
         log "Database MariaDB '${APP_NAME}' dan user '${APP_NAME}'@'${db_host_pattern}' berhasil dibuat."
     else
         su - postgres -c "psql -v ON_ERROR_STOP=1" <<SQL
+SET password_encryption = 'scram-sha-256';
 CREATE USER "${APP_NAME}" WITH PASSWORD '${db_password_sql}';
 CREATE DATABASE "${APP_NAME}" OWNER "${APP_NAME}";
 SQL
@@ -540,6 +622,11 @@ EOF
     if ! nginx -t; then
         rm -f -- "$link"
         die "Validasi Nginx gagal. Symlink Django dilepas."
+    fi
+
+    if [[ "$DB_ENGINE" == "postgresql" ]]; then
+        configure_postgres_hba "$APP_NAME" "$network_subnet" \
+            || die "Gagal mengatur akses PostgreSQL untuk ${APP_NAME}. Konfigurasi tersedia di $deploy."
     fi
 
     # Application Registry (Wazuh/DefenseOps compatible)
